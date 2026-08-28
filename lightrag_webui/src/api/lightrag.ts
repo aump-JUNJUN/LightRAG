@@ -167,6 +167,16 @@ export type LightragStatus = {
  */
 export type QueryMode = 'naive' | 'local' | 'global' | 'hybrid' | 'mix' | 'bypass'
 
+export type SidecarAttachment = {
+  im_id: string
+  doc_id: string
+  type: string
+  format: string
+  path: string
+  heading?: string | null
+  title?: string | null
+}
+
 export type Message = {
   role: 'user' | 'assistant' | 'system'
   content: string
@@ -175,6 +185,7 @@ export type Message = {
   thinkingTime?: number | null
   responseTime?: number | null
   firstTokenTime?: number | null
+  attachments?: SidecarAttachment[]
 }
 
 export type QueryRequest = {
@@ -217,6 +228,7 @@ export type QueryRequest = {
 export type QueryResponse = {
   response: string
   response_time?: number
+  attachments?: SidecarAttachment[]
 }
 
 export type EntityUpdateResponse = {
@@ -607,6 +619,44 @@ export const isUserAbortError = (
   error: unknown
 ): boolean => Boolean(signal?.aborted) || (error as Error)?.name === 'AbortError'
 
+type NdjsonStreamHandlers = {
+  onChunk: (chunk: string) => void
+  onError?: (error: string) => void
+  onResponseTime?: (seconds: number) => void
+  onProgress?: (event: string) => void
+  onAttachments?: (attachments: SidecarAttachment[]) => void
+}
+
+/**
+ * Dispatch fields from a single NDJSON object. A line may combine multiple
+ * fields (e.g. cache-hit ``/query/stream`` emits response + attachments
+ * together); each present field is handled independently.
+ */
+function _dispatchNdjsonLine(
+  parsed: Record<string, unknown>,
+  handlers: NdjsonStreamHandlers
+): void {
+  const { onChunk, onError, onResponseTime, onProgress, onAttachments } = handlers
+
+  if (typeof parsed.response === 'string') {
+    onChunk(parsed.response)
+  }
+  if (typeof parsed.error === 'string') {
+    onError?.(parsed.error)
+  }
+  if (parsed.response_time !== undefined && onResponseTime) {
+    onResponseTime(Number(parsed.response_time))
+  }
+  if (typeof parsed.progress === 'string' && onProgress) {
+    onProgress(parsed.progress)
+  }
+  if (Array.isArray(parsed.attachments) && onAttachments) {
+    onAttachments(parsed.attachments as SidecarAttachment[])
+  }
+  // references-only lines are silently consumed —
+  // the caller only cares about response chunks and errors.
+}
+
 /**
  * Read an NDJSON (application/x-ndjson) stream from a fetch Response body
  * and dispatch each parsed line to ``onChunk`` / ``onError``.
@@ -619,7 +669,8 @@ async function _readNdjsonStream(
   onChunk: (chunk: string) => void,
   onError: ((error: string) => void) | undefined,
   onResponseTime?: (seconds: number) => void,
-  onProgress?: (event: string) => void
+  onProgress?: (event: string) => void,
+  onAttachments?: (attachments: SidecarAttachment[]) => void
 ): Promise<void> {
   if (!response.body) {
     throw new Error('Response body is null');
@@ -645,18 +696,14 @@ async function _readNdjsonStream(
         if (!trimmed) continue;
 
         try {
-          const parsed = JSON.parse(trimmed);
-          if (parsed.response) {
-            onChunk(parsed.response);
-          } else if (parsed.error) {
-            onError?.(parsed.error);
-          } else if (parsed.response_time !== undefined && onResponseTime) {
-            onResponseTime(parsed.response_time);
-          } else if (parsed.progress && onProgress) {
-            onProgress(parsed.progress);
-          }
-          // references-only lines are silently consumed —
-          // the caller only cares about response chunks and errors.
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          _dispatchNdjsonLine(parsed, {
+            onChunk,
+            onError,
+            onResponseTime,
+            onProgress,
+            onAttachments,
+          });
         } catch {
           // Truncated or malformed JSON — log and skip the line so one
           // bad line does not kill the whole stream.
@@ -676,16 +723,14 @@ async function _readNdjsonStream(
   // Process any remaining data in the buffer after the stream ends
   if (buffer.trim()) {
     try {
-      const parsed = JSON.parse(buffer);
-      if (parsed.response) {
-        onChunk(parsed.response);
-      } else if (parsed.error) {
-        onError?.(parsed.error);
-      } else if (parsed.response_time !== undefined && onResponseTime) {
-        onResponseTime(parsed.response_time);
-      } else if (parsed.progress && onProgress) {
-        onProgress(parsed.progress);
-      }
+      const parsed = JSON.parse(buffer) as Record<string, unknown>;
+      _dispatchNdjsonLine(parsed, {
+        onChunk,
+        onError,
+        onResponseTime,
+        onProgress,
+        onAttachments,
+      });
     } catch {
       console.warn('Failed to parse final NDJSON buffer:', buffer.substring(0, 120));
       onError?.(
@@ -794,7 +839,8 @@ export const queryTextStream = async (
   onError?: (error: string) => void,
   signal?: AbortSignal,
   onResponseTime?: (seconds: number) => void,
-  onProgress?: (event: string) => void
+  onProgress?: (event: string) => void,
+  onAttachments?: (attachments: SidecarAttachment[]) => void
 ) => {
   const headers = _buildStreamHeaders();
 
@@ -873,7 +919,7 @@ export const queryTextStream = async (
     }
 
     // --- Read the NDJSON stream (happy path or refreshed retry) ------------
-    await _readNdjsonStream(activeResponse, onChunk, onError, onResponseTime, onProgress);
+    await _readNdjsonStream(activeResponse, onChunk, onError, onResponseTime, onProgress, onAttachments);
   } catch (error) {
     const classified = _classifyStreamError(error, signal);
     if (classified === null) {

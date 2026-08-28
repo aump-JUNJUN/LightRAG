@@ -197,6 +197,94 @@ describe('queryTextStream — normal path', () => {
     expect(errors).toEqual([])
   })
 
+  test('forwards attachments lines to onAttachments', async () => {
+    const attachments: import('./lightrag').SidecarAttachment[][] = []
+
+    installFetchMock(() =>
+      makeNdjsonResponse([
+        '{"progress": "retrieval"}',
+        '{"attachments": [{"im_id": "im-1", "doc_id": "doc-1", "type": "drawing", "format": "jpg", "path": "a.jpg", "title": "Figure 1"}]}',
+        '{"response": "See figures below."}',
+      ])
+    )
+
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      () => {},
+      () => {},
+      undefined,
+      undefined,
+      () => {},
+      (items) => attachments.push(items)
+    )
+
+    expect(attachments).toHaveLength(1)
+    expect(attachments[0]).toEqual([
+      {
+        im_id: 'im-1',
+        doc_id: 'doc-1',
+        type: 'drawing',
+        format: 'jpg',
+        path: 'a.jpg',
+        title: 'Figure 1',
+      },
+    ])
+  })
+
+  test('forwards attachments from combined non-streaming NDJSON line (cache hit)', async () => {
+    const chunks: string[] = []
+    const attachments: import('./lightrag').SidecarAttachment[][] = []
+
+    installFetchMock(() =>
+      makeNdjsonResponse([
+        '{"progress": "retrieval"}',
+        '{"response": "cached answer", "references": [{"reference_id": "1", "file_path": "/doc.pdf"}], "attachments": [{"im_id": "im-1", "doc_id": "doc-1", "type": "drawing", "format": "jpg", "path": "a.jpg", "title": "Figure 1"}]}',
+        '{"response_time": 0.5}',
+      ])
+    )
+
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      (c) => chunks.push(c),
+      () => {},
+      undefined,
+      undefined,
+      () => {},
+      (items) => attachments.push(items)
+    )
+
+    expect(chunks).toEqual(['cached answer'])
+    expect(attachments).toHaveLength(1)
+    expect(attachments[0][0].im_id).toBe('im-1')
+  })
+
+  test('forwards attachments after response chunks (PR-4 deferred order)', async () => {
+    const attachments: import('./lightrag').SidecarAttachment[][] = []
+    const chunks: string[] = []
+
+    installFetchMock(() =>
+      makeNdjsonResponse([
+        '{"references": [{"reference_id": "1", "file_path": "/doc.pdf"}]}',
+        '{"response": "Answer about dimensions."}',
+        '{"attachments": [{"im_id": "im-1", "doc_id": "doc-1", "type": "drawing", "format": "jpg", "path": "a.jpg", "title": "Figure 1"}]}',
+      ])
+    )
+
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      (c) => chunks.push(c),
+      () => {},
+      undefined,
+      undefined,
+      () => {},
+      (items) => attachments.push(items)
+    )
+
+    expect(chunks).toEqual(['Answer about dimensions.'])
+    expect(attachments).toHaveLength(1)
+    expect(attachments[0][0].im_id).toBe('im-1')
+  })
+
   test('forwards error lines to onError', async () => {
     const chunks: string[] = []
     const errors: string[] = []
