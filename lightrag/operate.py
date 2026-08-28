@@ -4489,7 +4489,7 @@ async def kg_query(
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
 
-    #提取关键词，这里返回的是两个列表，分别是高级别关键词和低级别关键词，调用大模型的API
+    # Extract high- and low-level keywords through the configured query LLM binding.
     hl_keywords, ll_keywords = await get_keywords_from_query(
         query, query_param, global_config, hashing_kv
     )
@@ -4515,8 +4515,7 @@ async def kg_query(
     hl_keywords_str = ", ".join(hl_keywords) if hl_keywords else ""
 
 
-    # Build query context (unified interface)
-    #调用构建查询上下文函数，返回的是一个字典，包含最终的查询上下文和原始数据
+    # Build query context via the unified 4-stage pipeline (search → truncate → merge → format).
     context_result = await _build_query_context(
         query,
         ll_keywords_str,
@@ -4536,7 +4535,7 @@ async def kg_query(
 
     # Return different content based on query parameters
     if query_param.only_need_context and not query_param.only_need_prompt:
-        #返回的是一个QueryResult对象，包含最终的查询上下文和原始数据
+        # Context-only mode: return assembled retrieval context without generating an answer.
         return QueryResult(
             content=context_result.context, raw_data=context_result.raw_data
         )
@@ -4627,7 +4626,7 @@ async def kg_query(
             await progress_callback(QueryProgress.GENERATING_RESPONSE)
 
 
-        #调用大模型的API，返回的是一个字符串，包含最终的回答
+        # Invoke the query LLM (streaming optional) to produce the final assistant answer.
         response = await use_model_func(
             user_query,
             system_prompt=sys_prompt,
@@ -5751,7 +5750,6 @@ async def _build_query_context(
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
 ) -> QueryContextResult | None:
-   #这个函数是构建查询上下文的主要函数，它将查询、关键词、知识图谱、实体、关系、文本块等数据进行处理，构建最终的查询上下文
     """
     Main query context building function using the new 4-stage architecture:
     1. Search -> 2. Truncate -> 3. Merge chunks -> 4. Build LLM context
@@ -5763,8 +5761,7 @@ async def _build_query_context(
         logger.warning("Query is empty, skipping context building")
         return None
 
-    # Stage 1: Pure search
-    #调用知识图谱搜索函数，返回的是一个字典，包含最终的实体和关系
+    # Stage 1: graph + vector search over entities, relations, and tracked chunks.
     search_result = await _perform_kg_search(
         query,
         ll_keywords,
@@ -5785,8 +5782,7 @@ async def _build_query_context(
             if not search_result["chunk_tracking"]:
                 return None
 
-    # Stage 2: Apply token truncation for LLM efficiency
-    #调用token截断函数，返回的是一个字典，包含截断后的实体和关系
+    # Stage 2: trim entity/relation payloads so the prompt stays within token limits.
     truncation_result = await _apply_token_truncation(
         search_result,
         query_param,
@@ -5794,8 +5790,7 @@ async def _build_query_context(
     )
 
 
-    # Stage 3: Merge chunks using filtered entities/relations
-    #调用合并函数，返回的是一个列表，包含合并后的实体和关系
+    # Stage 3: merge graph hits with vector chunk hits into one ordered chunk list.
     merged_chunks = await _merge_all_chunks(
         filtered_entities=truncation_result["filtered_entities"],
         filtered_relations=truncation_result["filtered_relations"],
@@ -5816,10 +5811,8 @@ async def _build_query_context(
     ):
         return None
 
-    # Stage 4: Build final LLM context with dynamic token processing
-    # _build_context_str now always returns tuple[str, dict]
-    #调用构建查询上下文函数，返回的是一个字符串，包含最终的查询上下文
-    context, raw_data = await _build_context_str( #返回的是一个元组，包含最终的查询上下文和原始数据
+    # Stage 4: render the final LLM context string plus structured raw_data for downstream enrich.
+    context, raw_data = await _build_context_str(
         entities_context=truncation_result["entities_context"],
         relations_context=truncation_result["relations_context"],
         merged_chunks=merged_chunks,

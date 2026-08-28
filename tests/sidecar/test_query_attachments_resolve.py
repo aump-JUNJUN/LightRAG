@@ -1,16 +1,16 @@
-"""Layer 2: sidecar / drawings.json resolution (uses GB/T fixture on disk).
+"""PR-1 L2 tests: resolve im-ids via sidecar ``drawings.json`` on disk.
 
-PR-1 的 L2 层单测：在 L1 已得到 im-id 之后，通过 sidecar URI 读取
-``*.drawings.json``，把 im-id 解析成可访问的图片路径和 attachment 字段。
+After L1 collects im-ids, L2 loads the sidecar index and maps each id to a
+local asset path plus attachment metadata (title, heading, format). These tests
+use the GB/T 70.3 parsed sidecar fixture when present.
 
-覆盖范围：
-- ``load_drawings_index`` — 从 sidecar 目录加载 im-id → 元数据 索引
-- ``resolve_asset_path`` — 把 drawings.json 里的相对 path 拼成磁盘绝对路径
-- ``resolve_single_drawing`` — 单张图 → 完整 attachment 字典（含 title/heading）
-- ``resolve_drawing_asset_file`` — 经 ``full_docs`` 查 sidecar_location 的异步入口
+Coverage:
+- ``load_drawings_index`` — build im-id → metadata map from ``*.drawings.json``
+- ``resolve_asset_path`` — join relative sidecar paths to on-disk jpg files
+- ``resolve_single_drawing`` — produce a full attachment dict for one drawing
+- ``resolve_drawing_asset_file`` — async entry that looks up ``full_docs.sidecar_location``
 
-依赖 GB/T 70.3 parsed sidecar fixture（``gb_t_sidecar_uri``）；缺失时相关用例会 skip。
-Golden 目标图：``GB_T_IM_ID_0002``（内六角沉头螺钉头部尺寸标注图）。
+Golden target: ``GB_T_IM_ID_0002`` (counterbore head dimension figure).
 """
 
 from __future__ import annotations
@@ -34,14 +34,14 @@ from tests.sidecar.conftest_query_attachments import (
     GB_T_PARSED_DIR,
 )
 
-# 与 collect / conftest 共用 doc hash；_IM_0001 在 GB/T drawings.json 里也存在
+# Same doc hash as collect/conftest; _IM_0001 also exists in the GB/T drawings index.
 _DOC_HASH = "116da71bde652ed78cf28934d0712aa6"
 _IM_0001 = f"im-{_DOC_HASH}-0001"
 
 
 @pytest.fixture(autouse=True)
 def _clear_drawings_cache():
-    """每个用例前后清空 drawings.json 进程内缓存，避免测试间互相污染。"""
+    """Clear the process-local drawings.json cache before and after each case."""
     clear_drawings_index_cache()
     yield
     clear_drawings_index_cache()
@@ -49,17 +49,17 @@ def _clear_drawings_cache():
 
 @pytest.mark.offline
 class TestDrawingsResolve:
-    """sidecar 读盘解析：drawings.json 索引 → 相对路径 → attachment 结构。"""
+    """Sidecar index loading and per-drawing attachment resolution."""
 
     def test_load_drawings_index(self, gb_t_sidecar_uri):
-        """``load_drawings_index`` 应返回以 im-id 为 key 的字典，且 golden 图 path 含 jpg 后缀。"""
+        """Return an im-id keyed dict; golden entry path ends with the expected jpg."""
         index = load_drawings_index(gb_t_sidecar_uri)
         assert _IM_0001 in index
         assert GB_T_IM_ID_0002 in index
         assert GB_T_JPG_SUFFIX in index[GB_T_IM_ID_0002]["path"]
 
     def test_resolve_path_ffda008de9ce(self, gb_t_sidecar_uri):
-        """``resolve_asset_path`` 把 index 里的相对 path 解析为真实存在的本地文件。"""
+        """Resolve a relative sidecar path to an existing local asset file."""
         index = load_drawings_index(gb_t_sidecar_uri)
         rel = index[GB_T_IM_ID_0002]["path"]
         asset = resolve_asset_path(gb_t_sidecar_uri, rel)
@@ -68,7 +68,7 @@ class TestDrawingsResolve:
         assert asset.is_file()
 
     def test_resolve_single_drawing_golden(self, gb_t_sidecar_uri):
-        """Golden：``resolve_single_drawing`` 对 im-0002 产出完整 attachment（含 title/heading）。"""
+        """Golden im-0002 resolves with full attachment fields including heading."""
         index = load_drawings_index(gb_t_sidecar_uri)
         item = resolve_single_drawing(
             im_id=GB_T_IM_ID_0002,
@@ -86,7 +86,7 @@ class TestDrawingsResolve:
 
     @pytest.mark.asyncio
     async def test_resolve_drawing_asset_file_golden(self, gb_t_sidecar_uri):
-        """异步入口：经 ``FakeFullDocs`` 查 doc → sidecar_uri，再返回 (Path, media_type)。"""
+        """Async helper returns (Path, media_type) via FakeFullDocs sidecar lookup."""
         from lightrag.sidecar.query_attachments import resolve_drawing_asset_file
 
         resolved = await resolve_drawing_asset_file(
@@ -100,7 +100,7 @@ class TestDrawingsResolve:
         assert media_type == "image/jpeg"
 
     def test_missing_im_id_skipped(self, gb_t_sidecar_uri):
-        """边界：drawings.json 中不存在的 im-id 应返回 None，不抛异常。"""
+        """Unknown im-ids return None instead of raising."""
         index = load_drawings_index(gb_t_sidecar_uri)
         assert (
             resolve_single_drawing(
@@ -113,13 +113,13 @@ class TestDrawingsResolve:
         )
 
     def test_missing_sidecar_returns_empty_index(self):
-        """边界：sidecar_uri 为 None 或不可解析的远程 URI 时，索引应为空 dict。"""
+        """None or remote-only URIs yield an empty index without errors."""
         assert load_drawings_index(None) == {}
         assert load_drawings_index("s3://bucket/x/") == {}
 
     def test_missing_jpg_skipped(self, gb_t_sidecar_uri, tmp_path):
-        """边界：index 里有记录但磁盘上 jpg 不存在时，``verify_file=True`` 应返回 None。"""
-        # 故意构造 index 指向不存在的相对 path（不依赖 tmp_path 写文件）
+        """When verify_file=True and the jpg is absent, resolution returns None."""
+        # Synthetic index entry pointing at a path that does not exist on disk.
         index = {
             _IM_0001: {
                 "id": _IM_0001,
@@ -138,7 +138,7 @@ class TestDrawingsResolve:
         )
 
     def test_drawings_json_readable(self):
-        """Fixture 自检：GB/T parsed 目录下存在 ``*.drawings.json`` 且含 ``drawings`` 键。"""
+        """Self-check: GB/T fixture directory contains a readable drawings.json payload."""
         if not GB_T_PARSED_DIR.is_dir():
             pytest.skip("GB/T fixture missing")
         drawings_files = list(GB_T_PARSED_DIR.glob("*.drawings.json"))

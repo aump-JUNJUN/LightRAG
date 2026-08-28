@@ -1,15 +1,16 @@
-"""Layer 1: im-id collection helpers (no disk I/O).
+"""PR-1 L1 tests: collect drawing ``im-id`` values from retrieval ``raw_data``.
 
-PR-1 的 L1 层单测：从检索结果 ``raw_data`` 里收集 drawing 的 ``im-id``，
-并建立 ``im-id → doc_id`` 映射，供 L2/L3 解析 sidecar 路径时使用。
+These tests exercise the first layer of the attachment pipeline—gathering stable
+drawing identifiers from retrieval output and mapping each ``im-id`` to its
+source ``doc_id``. No disk I/O or HTTP calls are involved.
 
-覆盖范围：
-- ``is_im_id`` / ``doc_id_from_im_id`` / ``doc_id_from_chunk_id`` 等格式工具
-- 三条收集路径：KG 实体名、chunk ``<drawing>`` 标签、持久化 chunk sidecar 元数据
-- 汇总入口 ``collect_im_ids`` 的去重合并
-- ``build_im_to_doc_map`` 从 im-id 反推 doc_id
+Coverage:
+- Format helpers: ``is_im_id``, ``doc_id_from_im_id``, ``doc_id_from_chunk_id``
+- Three collection paths: KG entity names, chunk ``<drawing>`` tags, persisted sidecar metadata
+- ``collect_im_ids`` deduplication across all sources
+- ``build_im_to_doc_map`` reverse lookup from ``im-id`` to ``doc_id``
 
-全程使用内存假数据，不读盘、不调 API；``@pytest.mark.offline`` 表示可离线跑。
+All cases use in-memory fixtures and are marked ``@pytest.mark.offline``.
 """
 
 from __future__ import annotations
@@ -28,33 +29,33 @@ from lightrag.sidecar.query_attachments import (
 )
 from tests.sidecar.conftest_query_attachments import GB_T_DOC_ID, GB_T_IM_ID_0002
 
-# 与国标 fixture 共用同一 doc hash，便于断言 doc_id 一致
+# Shared doc hash with the GB/T fixture so doc_id assertions stay consistent.
 _DOC_HASH = "116da71bde652ed78cf28934d0712aa6"
-# 本文件自建的第一张图 im-id（seq=0001）
+# Locally defined first drawing id in this module (seq=0001).
 _IM_0001 = f"im-{_DOC_HASH}-0001"
 
 
 @pytest.mark.offline
 class TestImIdHelpers:
-    """im-id / doc_id / chunk_id 格式识别与互转（L1 前置工具函数）。"""
+    """Unit tests for im-id / doc_id / chunk_id parsing helpers."""
 
     def test_is_im_id_valid(self):
-        """合法 im-id 形如 ``im-{32位hex}-{4位序号}``，应被识别。"""
+        """Accept canonical ids of the form ``im-{32hex}-{4digit}``."""
         assert is_im_id(_IM_0001)
         assert is_im_id(GB_T_IM_ID_0002)
 
     def test_is_im_id_rejects_garbage(self):
-        """空串、中文、chunk/doc 前缀等非 im-id 字符串应被拒绝。"""
+        """Reject empty strings, natural language, and non-im prefixes."""
         assert not is_im_id("")
         assert not is_im_id("图1")
         assert not is_im_id("doc-abc-chunk-1")
 
     def test_doc_id_from_im_id(self):
-        """从 ``im-{hash}-{seq}`` 提取 ``doc-{hash}``。"""
+        """Derive ``doc-{hash}`` from ``im-{hash}-{seq}``."""
         assert doc_id_from_im_id(_IM_0001) == GB_T_DOC_ID
 
     def test_doc_id_from_chunk_id(self):
-        """从 chunk_id 前缀解析所属 doc_id（含普通 chunk 与 mm-drawing chunk）。"""
+        """Parse owning doc_id from regular and mm-drawing chunk ids."""
         assert (
             doc_id_from_chunk_id(f"{GB_T_DOC_ID}-chunk-017") == GB_T_DOC_ID
         )
@@ -66,15 +67,15 @@ class TestImIdHelpers:
 
 @pytest.mark.offline
 class TestCollectImIds:
-    """从检索 ``raw_data`` 三条路径收集 im-id，并验证汇总与映射逻辑。"""
+    """Integration-style tests for the three im-id collection paths."""
 
     def test_entity_name_im_id(self):
-        """路径 1：KG 实体名本身就是 im-id 时（如图谱节点），应被收集。"""
+        """Path 1: collect when a KG entity name is itself an im-id."""
         entities = [{"entity_name": _IM_0001}]
         assert collect_im_ids_from_entities(entities) == {_IM_0001}
 
     def test_chunk_content_drawing_tags(self):
-        """路径 2：chunk 正文里的 ``<drawing id="im-…"/>`` 标签应全部解析出来。"""
+        """Path 2: parse every ``<drawing id="im-…"/>`` tag in chunk content."""
         content = (
             f'<drawing id="{_IM_0001}" format="jpg"/> '
             f'<drawing id="{GB_T_IM_ID_0002}" format="jpg"/>'
@@ -84,11 +85,11 @@ class TestCollectImIds:
         assert found == {_IM_0001, GB_T_IM_ID_0002}
 
     def test_chunk_content_no_drawing(self):
-        """路径 2 边界：无 drawing 标签的纯文本 chunk 应返回空集。"""
+        """Path 2 edge case: plain text chunks yield an empty set."""
         assert collect_im_ids_from_chunk_content([{"content": "plain text"}]) == set()
 
     def test_sidecar_id_on_mm_chunk(self):
-        """路径 3：持久化 chunk 的 sidecar 元数据（type/id/refs）应贡献 im-id。"""
+        """Path 3: read im-ids from persisted chunk sidecar type/id/refs metadata."""
         records = [
             {
                 "sidecar": {
@@ -101,7 +102,7 @@ class TestCollectImIds:
         assert collect_im_ids_from_sidecar_records(records) == {_IM_0001}
 
     def test_collect_deduplicates(self):
-        """汇总 ``collect_im_ids``：同一 im-id 从 entity、content、sidecar 三处出现只保留一份。"""
+        """``collect_im_ids`` keeps one copy when the same id appears on multiple paths."""
         raw_data = {
             "data": {
                 "entities": [{"entity_name": _IM_0001}],
@@ -113,7 +114,7 @@ class TestCollectImIds:
                 ],
             }
         }
-        # chunk_records_by_id 模拟 full_docs/chunks 存储里按 chunk_id 查 sidecar
+        # chunk_records_by_id mimics text_chunks.get_by_ids sidecar lookups.
         records = {
             f"{GB_T_DOC_ID}-chunk-1": {
                 "sidecar": {
@@ -126,7 +127,7 @@ class TestCollectImIds:
         assert collect_im_ids(raw_data, records) == {_IM_0001}
 
     def test_build_im_to_doc_map_from_im_id(self):
-        """``build_im_to_doc_map``：仅凭 im-id 自身 hash 段即可映射到 doc_id。"""
+        """``build_im_to_doc_map`` can infer doc_id from the im-id hash segment alone."""
         im_ids = {_IM_0001, GB_T_IM_ID_0002}
         mapping = build_im_to_doc_map(im_ids)
         assert mapping[_IM_0001] == GB_T_DOC_ID

@@ -1,15 +1,16 @@
 """Golden acceptance tests for PR-4 llm_select attachment presentation.
 
-PR-4「Channel A」验收用例：在不调用真实 LLM 的前提下，模拟完整链路——
+Simulates the full offline pipeline without a real LLM:
 
-  检索 raw_data → 构建候选 whitelist → LLM 输出 ``<present_drawings>`` 标签
-  → 解析/过滤选中 im-id → 仅对子集做 L3 enrich → ``data.attachments``
+  retrieval raw_data → candidate whitelist → ``<present_drawings>`` tags
+  → parse/filter selected im-ids → subset L3 enrich → ``data.attachments``
 
-与 PR-1 全量 enrich（``include_im_ids=None``）对比，验证 llm_select 模式能：
-- **Q1 尺寸题**：只展示 LLM 点名的相关图（2 张），而非检索到的全部 3 张
-- **Q2 文献题**：LLM 输出空标签 → 0 attachments，避免 v1.0 off 模式误展示图
+Compared against PR-1 full enrich (``include_im_ids=None``), verifies that
+``llm_select`` mode can:
+- **Q1 dimensions query**: show only LLM-selected figures (2) instead of all 3 retrieved
+- **Q2 bibliography query**: honor an empty tag → zero attachments
 
-依赖 GB/T 70.3 parsed sidecar fixture（``gb_t_sidecar_uri``）。
+Depends on the GB/T 70.3 parsed sidecar fixture (``gb_t_sidecar_uri``).
 """
 
 from __future__ import annotations
@@ -31,20 +32,20 @@ from tests.sidecar.conftest_query_attachments import (
     assert_valid_attachment,
 )
 
-# 与 conftest 共用 doc hash；下列 im-id 均来自 GB/T 70.3 drawings.json
+# im-ids below come from the GB/T 70.3 drawings.json fixture (shared doc hash).
 _DOC_HASH = "116da71bde652ed78cf28934d0712aa6"
-_IM_0001 = f"im-{_DOC_HASH}-0001"  # 图 1（部分螺纹螺钉）
-_IM_0003 = f"im-{_DOC_HASH}-0003"  # 图 3（型式尺寸相关）
-_IM_0007 = f"im-{_DOC_HASH}-0007"  # 图 7（文献 chunk 里出现，Q2 不应展示）
-_IM_FAKE = f"im-{_DOC_HASH}-9999"  # 伪造 id，用于 whitelist 过滤测试
+_IM_0001 = f"im-{_DOC_HASH}-0001"  # Figure 1 (partial thread screw)
+_IM_0003 = f"im-{_DOC_HASH}-0003"  # Figure 3 (form/dimensions)
+_IM_0007 = f"im-{_DOC_HASH}-0007"  # Figure 7 (appears in bibliography chunks)
+_IM_FAKE = f"im-{_DOC_HASH}-9999"  # Hallucinated id for whitelist filtering tests
 
-# 两条 golden 问句（仅作文档/断言锚点，测试本身不发起 query）
+# Golden query strings (fixture anchors only; tests do not call the live query API).
 _GOLDEN_DIMENSIONS_QUERY = "部分螺纹螺钉的型式尺寸如何规定？"
 _GOLDEN_BIBLIOGRAPHY_QUERY = "内六角沉头螺钉的参考文献有哪些？"
 
 
 def _dimension_retrieval_raw() -> dict:
-    """模拟「尺寸/型式」问题检索到的 raw_data：3 个 chunk 各含一张 drawing。"""
+    """Raw retrieval payload for a dimensions/form question with three drawing chunks."""
     return {
         "data": {
             "chunks": [
@@ -67,7 +68,7 @@ def _dimension_retrieval_raw() -> dict:
 
 
 def _bibliography_retrieval_raw() -> dict:
-    """模拟「参考文献」问题检索到的 raw_data：正文无图需求，但 chunk 里仍夹带 drawing 标签。"""
+    """Raw retrieval payload where chunks contain drawings but the answer needs none."""
     return {
         "data": {
             "chunks": [
@@ -99,7 +100,7 @@ async def _run_llm_select_pipeline(
     llm_text: str,
     full_docs: FakeFullDocs,
 ) -> tuple[str, list[dict]]:
-    """Parse present_drawings, whitelist, and enrich the selected subset."""
+    """Parse present_drawings, apply whitelist filtering, and enrich the subset."""
     _, whitelist = await build_drawing_candidates(raw, None, full_docs)
     raw.setdefault("metadata", {})["drawing_candidate_whitelist"] = sorted(whitelist)
     clean = apply_present_drawings_to_raw_data(
@@ -122,18 +123,17 @@ async def _run_llm_select_pipeline(
 
 @pytest.mark.offline
 class TestGoldenLlmSelect:
-    """PR-4 golden 验收：llm_select 子集展示 vs off 模式全量展示的行为差异。"""
+    """Golden cases contrasting llm_select subset enrich vs off-mode full enrich."""
 
     @pytest.mark.asyncio
     async def test_golden_q1_dimensions_shows_related_figures(
         self, gb_t_sidecar_uri
     ):
-        """Golden Q1：尺寸意图 — LLM 点名 im-0001、im-0003，只 enrich 这 2 张图。
+        """Dimensions intent: LLM selects im-0001 and im-0003; only those two are enriched.
 
-        检索侧有 3 张候选（0001/0003/0002），LLM 正文末尾带
-        ``<present_drawings>im-0001,im-0003</present_drawings>``。
-        期望：attachments 恰好 2 条；标签从 clean 文本中剥离。
-        对比 off 模式（``include_im_ids=None``）仍会 ≥3 条 — 说明 llm_select 做了子集裁剪。
+        Retrieval exposes three candidates (0001/0003/0002). The simulated LLM appends
+        ``<present_drawings>im-0001,im-0003</present_drawings>``. Expect exactly two
+        attachments and stripped tags in the visible answer. Off mode still enriches ≥3.
         """
         full_docs = FakeFullDocs(gb_t_sidecar_uri)
         raw = _dimension_retrieval_raw()
@@ -156,7 +156,7 @@ class TestGoldenLlmSelect:
         for item in attachments:
             assert_valid_attachment(item)
 
-        # v1.0 off-mode：不按 LLM 选择，检索到几张就 enrich 几张
+        # Off mode (default): ignore LLM selection and enrich every retrieved id.
         off_mode = await enrich_raw_data_attachments(
             raw,
             None,
@@ -169,11 +169,11 @@ class TestGoldenLlmSelect:
     async def test_golden_q2_bibliography_shows_zero_figures(
         self, gb_t_sidecar_uri
     ):
-        """Golden Q2：文献意图 — LLM 输出空 ``<present_drawings></present_drawings>`` → 0 图。
+        """Bibliography intent: empty present_drawings tag → zero attachments.
 
-        检索 raw_data 里虽有 3 个 drawing chunk，但 LLM 明确表示不展示图。
-        期望：attachments == []，metadata.present_drawings == []。
-        对比 off 模式仍会 ≥3 条 — 即 v1.0 §8.1 误展示图的 bug 场景。
+        Retrieval still contains drawing chunks, but the LLM explicitly selects none.
+        Expect ``attachments == []`` and ``metadata.present_drawings == []``. Off mode
+        would still enrich ≥3 ids (legacy over-display behavior).
         """
         full_docs = FakeFullDocs(gb_t_sidecar_uri)
         raw = _bibliography_retrieval_raw()
@@ -193,7 +193,7 @@ class TestGoldenLlmSelect:
         assert attachments == []
         assert raw["metadata"]["present_drawings"] == []
 
-        # v1.0 off-mode：不管 LLM 怎么说，检索有图就展示（bug）
+        # Off mode: enrich every retrieved drawing regardless of LLM intent.
         off_mode = await enrich_raw_data_attachments(
             raw,
             None,
@@ -204,11 +204,7 @@ class TestGoldenLlmSelect:
 
     @pytest.mark.asyncio
     async def test_missing_tag_yields_zero_attachments(self, gb_t_sidecar_uri):
-        """边界：LLM 回复里完全没有 ``<present_drawings>`` 标签 → 不 enrich 任何图。
-
-        即使 whitelist 里有多张候选，parse 结果为空，``resolve_include_im_ids``
-        在 llm_select 模式下应返回空集。
-        """
+        """When the LLM output lacks present_drawings, llm_select resolves to an empty include set."""
         raw = _bibliography_retrieval_raw()
         _, whitelist = await build_drawing_candidates(
             raw,
@@ -227,7 +223,7 @@ class TestGoldenLlmSelect:
         assert include == set()
 
     def test_whitelist_rejects_hallucinated_ids(self):
-        """边界：LLM 幻觉出的 im-id 不在 whitelist 内时，``filter_im_ids_by_whitelist`` 丢弃。"""
+        """``filter_im_ids_by_whitelist`` drops ids that were not retrieval candidates."""
         allowed = {_IM_0001, _IM_0003}
         selected = filter_im_ids_by_whitelist([_IM_0001, _IM_FAKE], allowed)
         assert selected == [_IM_0001]

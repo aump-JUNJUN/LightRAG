@@ -17,7 +17,7 @@ GB_T_PARSED_DIR = (
     / "MinerU_markdown_GB_T_70.3-2023_3374_2089563653659709440.md.parsed"
 )
 
-#国标doc_id
+# GB/T 70.3 fixture document id (stable hash from parsed sidecar tree).
 GB_T_DOC_ID = "doc-116da71bde652ed78cf28934d0712aa6"
 GB_T_IM_ID_0002 = "im-116da71bde652ed78cf28934d0712aa6-0002"
 GB_T_IM_0002_TITLE = "内六角沉头螺钉头部尺寸标注图"

@@ -443,7 +443,7 @@ def apply_present_drawings_to_raw_data(
         raw_data["metadata"] = metadata
     metadata[PRESENT_DRAWINGS_METADATA_KEY] = filtered
 
-    #返回的是全部的正文干净后的结果
+    # Tags are stripped above; return the fully cleaned assistant text for callers.
     return clean
 
     
@@ -516,7 +516,8 @@ class PresentDrawingsStreamWrapper:
                     yield emit
         clean_tail, _ = parse_present_drawings(pending)
         if clean_tail:
-            yield clean_tail   #全部的正文干净后的结果
+            # Flush the final holdback buffer after stripping any trailing present_drawings tag.
+            yield clean_tail
 
     async def finalize_attachments(
         self,

@@ -395,7 +395,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
     # Directory
     # ---
-    #等号后面的是默认值 接着用field来对参数进行包装
+    # Dataclass defaults below; field() attaches per-attribute metadata/docstrings.
     working_dir: str = field(default="./rag_storage")
     """Directory where cache and temporary files are stored."""
 
@@ -630,7 +630,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     # Embedding
     # ---
 
-    embedding_func: EmbeddingFunc | None = field(default=None)  #属性变为方法进行使用/调用
+    embedding_func: EmbeddingFunc | None = field(default=None)
     """Function for computing text embeddings. Must be set before use."""
 
     embedding_token_limit: int | None = field(default=None, init=False)
@@ -1780,7 +1780,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
-    #异步操作
     async def ainsert(
         self,
         input: str | list[str],
@@ -1823,7 +1822,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Returns:
             str: tracking ID for monitoring processing status
         """
-        # Generate track_id if not provided  #可追踪的id
+        # Generate track_id if not provided.
         if track_id is None:
             track_id = generate_track_id("insert")
 
@@ -1834,14 +1833,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # carrier; runtime split args are an ainsert-only concern.
         from lightrag.parser.routing import resolve_chunk_options
 
-        #其是有着return值的 返回的应该是一个dict的形式
+        # resolve_chunk_options returns a per-document chunk_options dict snapshot.
         chunk_opts = resolve_chunk_options(
             self.addon_params,
             split_by_character=split_by_character,
             split_by_character_only=split_by_character_only,
         )
 
-        #调用apipeline_enqueue_documents方法，进行文档入库  为什么return的是track_id?
+        # Enqueue documents; track_id lets callers poll ingest status while processing runs.
         await self.apipeline_enqueue_documents(
             input,
             ids,
@@ -1851,7 +1850,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         )
 
 
-        #调用apipeline_process_enqueue_documents方法，进行文档处理
+        # Drain the queue through the full ingest pipeline (chunk, embed, graph, etc.).
         await self.apipeline_process_enqueue_documents()
 
         return track_id
@@ -4178,7 +4177,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         progress_callback=None,
     ) -> dict[str, Any]:
         """
-        返回的是llm的响应内容
         Asynchronous complete query API: returns structured retrieval results with LLM generation.
 
         This function performs a single query operation and returns both structured data and LLM response,
@@ -4190,7 +4188,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             system_prompt: Optional custom system prompt for LLM generation.
 
         Returns:
-            dict[str, Any]: Complete response with structured data and LLM response.  #返回的是个dict
+            dict[str, Any]: Complete response with structured data and LLM response.
         """
         
         logger.debug(f"[aquery_llm] Query param: {param}")

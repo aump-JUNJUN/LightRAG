@@ -353,7 +353,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
     combined_auth = get_combined_auth_dependency(api_key)
 
-    # FastAPI："这个接口返回的数据长这样"。FastAPI 看到这个声明后，就知道该用什么规则来转换返回值。
+    # response_model tells FastAPI how to validate and serialize POST /query JSON responses.
     @router.post(
         "/query",
         response_model=QueryResponse,
@@ -567,7 +567,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             param.stream = False
             # Unified approach: always use aquery_llm for both cases
             start_time = time.perf_counter()
-            #aquery_llm 是 LightRAG 库层的核心函数，用于执行 LLM 查询
+            # Library entry point: runs retrieval, optional LLM answer, and attachment enrich hooks.
             result = await rag.aquery_llm(request.query, param=param)
             response_time = round(time.perf_counter() - start_time, 3)
 
@@ -607,7 +607,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Return response with or without references based on request
             if request.include_references:
-                #这几行把库层 result 拆出来的字段，拼成 QueryResponse，FastAPI 再把它序列化成 POST /query 的 HTTP JSON 响应。
+                # Map library fields into QueryResponse for the non-streaming HTTP JSON payload.
                 return QueryResponse(
                     response=response_content,
                     references=references,
