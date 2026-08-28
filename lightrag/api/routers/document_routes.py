@@ -48,6 +48,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import FileResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -6129,6 +6130,54 @@ def create_document_routes(
                 token=destructive_token,
                 action=_clear_release,
             )
+
+    @router.get(
+        "/sidecar/assets",
+        dependencies=[Depends(combined_auth)],
+        responses={
+            200: {
+                "description": "Sidecar drawing asset file",
+                "content": {"image/jpeg": {}, "image/png": {}},
+            },
+            404: {"description": "Document, drawing id, or asset file not found"},
+        },
+    )
+    async def get_sidecar_asset(
+        doc_id: str = Query(..., min_length=1, description="Source document id"),
+        im_id: str = Query(
+            ...,
+            min_length=1,
+            description="Drawing identifier (im-{doc_hash}-{seq})",
+        ),
+    ):
+        """Serve an on-disk sidecar drawing asset for query-time attachments."""
+        from lightrag.sidecar.query_attachments import resolve_drawing_asset_file
+
+        try:
+            resolved = await resolve_drawing_asset_file(
+                doc_id=doc_id,
+                im_id=im_id,
+                full_docs_db=rag.full_docs,
+            )
+        except Exception as e:
+            logger.error(
+                "Failed to resolve sidecar asset doc_id=%s im_id=%s: %s",
+                doc_id,
+                im_id,
+                e,
+                exc_info=True,
+            )
+            raise internal_server_error(e) from e
+
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="Sidecar asset not found")
+
+        asset_path, media_type = resolved
+        return FileResponse(
+            path=asset_path,
+            media_type=media_type,
+            filename=asset_path.name,
+        )
 
     @router.get(
         "/pipeline_status",
