@@ -145,6 +145,10 @@ from lightrag.operate import (
     naive_query,
     rebuild_knowledge_from_chunks,
 )
+from lightrag.sidecar.query_attachments import (
+    enrich_raw_data_attachments,
+    resolve_include_im_ids_for_enrich,
+)
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     KG_RECOVERY_WARNINGS_METADATA_KEY,
@@ -391,7 +395,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
     # Directory
     # ---
-
+    #等号后面的是默认值 接着用field来对参数进行包装
     working_dir: str = field(default="./rag_storage")
     """Directory where cache and temporary files are stored."""
 
@@ -626,7 +630,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     # Embedding
     # ---
 
-    embedding_func: EmbeddingFunc | None = field(default=None)
+    embedding_func: EmbeddingFunc | None = field(default=None)  #属性变为方法进行使用/调用
     """Function for computing text embeddings. Must be set before use."""
 
     embedding_token_limit: int | None = field(default=None, init=False)
@@ -1362,6 +1366,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
         self.embedding_token_limit = embedding_max_token_size
 
+
         # Fix global_config now
         global_config = self._build_global_config()
         # Restore original EmbeddingFunc object (asdict converts it to dict)
@@ -1369,6 +1374,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
+
 
         # Step 2: Apply priority wrapper decorator to EmbeddingFunc's inner func
         # Create a NEW EmbeddingFunc instance with the wrapped func to avoid mutating the caller's object
@@ -1383,6 +1389,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )(self.embedding_func.func)
             # Use dataclasses.replace() to create a new instance, leaving the original unchanged
             self.embedding_func = replace(self.embedding_func, func=wrapped_func)
+
 
         # Initialize all storages
         self.key_string_value_json_storage_cls: type[BaseKVStorage] = get_storage_class(
@@ -1403,6 +1410,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self.graph_storage_cls = partial(  # type: ignore
             self.graph_storage_cls, global_config=global_config
         )
+
 
         # Initialize document status storage
         self.doc_status_storage_cls = get_storage_class(self.doc_status_storage)
@@ -1566,6 +1574,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self._storages_status = StoragesStatus.CREATED
 
     async def initialize_storages(self):
+        
         """Storage initialization must be called one by one to prevent deadlock"""
         if self._storages_status == StoragesStatus.CREATED:
             # Record the loop the storages (and their shared_storage locks) bind
@@ -1771,6 +1780,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    #异步操作
     async def ainsert(
         self,
         input: str | list[str],
@@ -1813,7 +1823,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Returns:
             str: tracking ID for monitoring processing status
         """
-        # Generate track_id if not provided
+        # Generate track_id if not provided  #可追踪的id
         if track_id is None:
             track_id = generate_track_id("insert")
 
@@ -1824,11 +1834,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # carrier; runtime split args are an ainsert-only concern.
         from lightrag.parser.routing import resolve_chunk_options
 
+        #其是有着return值的 返回的应该是一个dict的形式
         chunk_opts = resolve_chunk_options(
             self.addon_params,
             split_by_character=split_by_character,
             split_by_character_only=split_by_character_only,
         )
+
+        #调用apipeline_enqueue_documents方法，进行文档入库  为什么return的是track_id?
         await self.apipeline_enqueue_documents(
             input,
             ids,
@@ -1836,9 +1849,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             track_id,
             chunk_options=chunk_opts,
         )
+
+
+        #调用apipeline_process_enqueue_documents方法，进行文档处理
         await self.apipeline_process_enqueue_documents()
 
         return track_id
+
+
 
     # TODO: deprecated, use insert instead
     def insert_custom_chunks(
@@ -4129,6 +4147,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             logger.info("[aquery_data] Query returned no results.")
         else:
             # Extract raw_data from QueryResult
+            if query_result.raw_data:
+                query_result.raw_data = await enrich_raw_data_attachments(
+                    query_result.raw_data,
+                    self.text_chunks,
+                    self.full_docs,
+                )
             final_data = query_result.raw_data or {}
 
             # Log final result counts - adapt to new data format from convert_to_user_format
@@ -4154,6 +4178,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         progress_callback=None,
     ) -> dict[str, Any]:
         """
+        返回的是llm的响应内容
         Asynchronous complete query API: returns structured retrieval results with LLM generation.
 
         This function performs a single query operation and returns both structured data and LLM response,
@@ -4165,8 +4190,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             system_prompt: Optional custom system prompt for LLM generation.
 
         Returns:
-            dict[str, Any]: Complete response with structured data and LLM response.
+            dict[str, Any]: Complete response with structured data and LLM response.  #返回的是个dict
         """
+        
         logger.debug(f"[aquery_llm] Query param: {param}")
 
         global_config = self._build_global_config()
@@ -4187,6 +4213,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     system_prompt=system_prompt,
                     chunks_vdb=self.chunks_vdb,
                     progress_callback=progress_callback,
+                    full_docs_db=self.full_docs,
                 )
             elif param.mode == "naive":
                 query_result = await naive_query(
@@ -4198,6 +4225,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     system_prompt=system_prompt,
                     text_chunks_db=self.text_chunks,
                     progress_callback=progress_callback,
+                    full_docs_db=self.full_docs,
                 )
             elif param.mode == "bypass":
                 # Bypass mode: directly use LLM without knowledge retrieval
@@ -4266,6 +4294,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
             # Extract structured data from query result
             raw_data = query_result.raw_data or {}
+            metadata = raw_data.get("metadata")
+            deferred_attachment_enrich = (
+                query_result.is_streaming
+                and isinstance(metadata, dict)
+                and metadata.get("deferred_attachment_enrich")
+            )
+            if deferred_attachment_enrich:
+                if "data" not in raw_data or not isinstance(raw_data["data"], dict):
+                    raw_data["data"] = {}
+                raw_data["data"]["attachments"] = []
+            else:
+                include_im_ids = resolve_include_im_ids_for_enrich(
+                    raw_data, global_config
+                )
+                raw_data = await enrich_raw_data_attachments(
+                    raw_data,
+                    self.text_chunks,
+                    self.full_docs,
+                    include_im_ids=include_im_ids,
+                )
             raw_data["llm_response"] = {
                 "content": query_result.content
                 if not query_result.is_streaming

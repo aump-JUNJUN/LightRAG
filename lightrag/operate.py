@@ -75,6 +75,13 @@ from lightrag.chunk_schema import (
     strip_internal_multimodal_markup_for_extraction,
 )
 from lightrag.prompt import PROMPTS, resolve_entity_extraction_prompt_profile
+from lightrag.sidecar.query_attachments import (
+    append_drawing_menu_to_sys_prompt,
+    apply_present_drawings_to_raw_data,
+    drawing_candidate_whitelist_from_raw_data,
+    is_llm_select_present_mode,
+    wrap_present_drawings_stream,
+)
 from lightrag.constants import (
     GRAPH_FIELD_SEP,
     DEFAULT_MAX_ENTITY_TOKENS,
@@ -4437,6 +4444,7 @@ async def kg_query(
     system_prompt: str | None = None,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    full_docs_db: BaseKVStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -4452,6 +4460,7 @@ async def kg_query(
         hashing_kv: Cache storage
         system_prompt: System prompt
         chunks_vdb: Document chunks vector database
+        full_docs_db: Full document storage for sidecar drawing menu / attachments
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -4479,12 +4488,15 @@ async def kg_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
+
+    #提取关键词，这里返回的是两个列表，分别是高级别关键词和低级别关键词，调用大模型的API
     hl_keywords, ll_keywords = await get_keywords_from_query(
         query, query_param, global_config, hashing_kv
     )
 
     logger.debug(f"High-level keywords: {hl_keywords}")
     logger.debug(f"Low-level  keywords: {ll_keywords}")
+
 
     # Handle empty keywords
     if ll_keywords == [] and query_param.mode in ["local", "hybrid", "mix"]:
@@ -4498,10 +4510,13 @@ async def kg_query(
         else:
             return QueryResult(content=PROMPTS["fail_response"])
 
+
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
     hl_keywords_str = ", ".join(hl_keywords) if hl_keywords else ""
 
+
     # Build query context (unified interface)
+    #调用构建查询上下文函数，返回的是一个字典，包含最终的查询上下文和原始数据
     context_result = await _build_query_context(
         query,
         ll_keywords_str,
@@ -4521,6 +4536,7 @@ async def kg_query(
 
     # Return different content based on query parameters
     if query_param.only_need_context and not query_param.only_need_prompt:
+        #返回的是一个QueryResult对象，包含最终的查询上下文和原始数据
         return QueryResult(
             content=context_result.context, raw_data=context_result.raw_data
         )
@@ -4539,12 +4555,26 @@ async def kg_query(
         user_prompt=user_prompt,
         context_data=context_result.context,
     )
+    raw_data = context_result.raw_data
+
+    sys_prompt = await append_drawing_menu_to_sys_prompt(
+        sys_prompt,
+        raw_data,
+        text_chunks_db,
+        full_docs_db,
+        global_config,
+    )
+    drawing_menu_cache_key = ""
+    if is_llm_select_present_mode(global_config):
+        drawing_menu_cache_key = ",".join(
+            sorted(drawing_candidate_whitelist_from_raw_data(raw_data))
+        )
 
     user_query = query
 
     if query_param.only_need_prompt:
         prompt_content = "\n\n".join([sys_prompt, "---User Query---", user_query])
-        return QueryResult(content=prompt_content, raw_data=context_result.raw_data)
+        return QueryResult(content=prompt_content, raw_data=raw_data)
 
     # Call LLM
     tokenizer: Tokenizer = global_config["tokenizer"]
@@ -4577,6 +4607,7 @@ async def kg_query(
         query_param.user_prompt or "",
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        drawing_menu_cache_key,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -4594,6 +4625,9 @@ async def kg_query(
     else:
         if progress_callback:
             await progress_callback(QueryProgress.GENERATING_RESPONSE)
+
+
+        #调用大模型的API，返回的是一个字符串，包含最终的回答
         response = await use_model_func(
             user_query,
             system_prompt=sys_prompt,
@@ -4601,6 +4635,7 @@ async def kg_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+
 
         if (
             answer_cache_kv
@@ -4636,7 +4671,8 @@ async def kg_query(
                 ),
             )
 
-    # Return unified result based on actual response type
+    whitelist = drawing_candidate_whitelist_from_raw_data(raw_data)
+
     if isinstance(response, str):
         # Non-streaming response (string)
         if len(response) > len(sys_prompt):
@@ -4650,12 +4686,30 @@ async def kg_query(
                 .strip()
             )
 
-        return QueryResult(content=response, raw_data=context_result.raw_data)
+        if is_llm_select_present_mode(global_config):
+            response = apply_present_drawings_to_raw_data(
+                raw_data,
+                response,
+                whitelist=whitelist,
+            )
+
+        return QueryResult(content=response, raw_data=raw_data)
     else:
-        # Streaming response (AsyncIterator)
+        stream_iter = response
+        if is_llm_select_present_mode(global_config):
+            metadata = raw_data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                raw_data["metadata"] = metadata
+            metadata["deferred_attachment_enrich"] = True
+            stream_iter = wrap_present_drawings_stream(
+                response,
+                raw_data=raw_data,
+                whitelist=whitelist,
+            )
         return QueryResult(
-            response_iterator=response,
-            raw_data=context_result.raw_data,
+            response_iterator=stream_iter,
+            raw_data=raw_data,
             is_streaming=True,
         )
 
@@ -5697,6 +5751,7 @@ async def _build_query_context(
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
 ) -> QueryContextResult | None:
+   #这个函数是构建查询上下文的主要函数，它将查询、关键词、知识图谱、实体、关系、文本块等数据进行处理，构建最终的查询上下文
     """
     Main query context building function using the new 4-stage architecture:
     1. Search -> 2. Truncate -> 3. Merge chunks -> 4. Build LLM context
@@ -5709,6 +5764,7 @@ async def _build_query_context(
         return None
 
     # Stage 1: Pure search
+    #调用知识图谱搜索函数，返回的是一个字典，包含最终的实体和关系
     search_result = await _perform_kg_search(
         query,
         ll_keywords,
@@ -5730,13 +5786,16 @@ async def _build_query_context(
                 return None
 
     # Stage 2: Apply token truncation for LLM efficiency
+    #调用token截断函数，返回的是一个字典，包含截断后的实体和关系
     truncation_result = await _apply_token_truncation(
         search_result,
         query_param,
         text_chunks_db.global_config,
     )
 
+
     # Stage 3: Merge chunks using filtered entities/relations
+    #调用合并函数，返回的是一个列表，包含合并后的实体和关系
     merged_chunks = await _merge_all_chunks(
         filtered_entities=truncation_result["filtered_entities"],
         filtered_relations=truncation_result["filtered_relations"],
@@ -5759,7 +5818,8 @@ async def _build_query_context(
 
     # Stage 4: Build final LLM context with dynamic token processing
     # _build_context_str now always returns tuple[str, dict]
-    context, raw_data = await _build_context_str(
+    #调用构建查询上下文函数，返回的是一个字符串，包含最终的查询上下文
+    context, raw_data = await _build_context_str( #返回的是一个元组，包含最终的查询上下文和原始数据
         entities_context=truncation_result["entities_context"],
         relations_context=truncation_result["relations_context"],
         merged_chunks=merged_chunks,
@@ -6413,6 +6473,7 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     progress_callback: ProgressCallback | None = None,
+    full_docs_db: BaseKVStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute naive query and return unified QueryResult object.
@@ -6564,6 +6625,19 @@ async def naive_query(
         content_data=context_content,
     )
 
+    sys_prompt = await append_drawing_menu_to_sys_prompt(
+        sys_prompt,
+        raw_data,
+        text_chunks_db,
+        full_docs_db,
+        global_config,
+    )
+    drawing_menu_cache_key = ""
+    if is_llm_select_present_mode(global_config):
+        drawing_menu_cache_key = ",".join(
+            sorted(drawing_candidate_whitelist_from_raw_data(raw_data))
+        )
+
     user_query = query
 
     if query_param.only_need_prompt:
@@ -6585,6 +6659,7 @@ async def naive_query(
         query_param.user_prompt or "",
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        drawing_menu_cache_key,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -6638,7 +6713,8 @@ async def naive_query(
                 ),
             )
 
-    # Return unified result based on actual response type
+    whitelist = drawing_candidate_whitelist_from_raw_data(raw_data)
+
     if isinstance(response, str):
         # Non-streaming response (string)
         if len(response) > len(sys_prompt):
@@ -6653,9 +6729,29 @@ async def naive_query(
                 .strip()
             )
 
+        if is_llm_select_present_mode(global_config):
+            response = apply_present_drawings_to_raw_data(
+                raw_data,
+                response,
+                whitelist=whitelist,
+            )
+
         return QueryResult(content=response, raw_data=raw_data)
     else:
-        # Streaming response (AsyncIterator)
+        stream_iter = response
+        if is_llm_select_present_mode(global_config):
+            metadata = raw_data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                raw_data["metadata"] = metadata
+            metadata["deferred_attachment_enrich"] = True
+            stream_iter = wrap_present_drawings_stream(
+                response,
+                raw_data=raw_data,
+                whitelist=whitelist,
+            )
         return QueryResult(
-            response_iterator=response, raw_data=raw_data, is_streaming=True
+            response_iterator=stream_iter,
+            raw_data=raw_data,
+            is_streaming=True,
         )

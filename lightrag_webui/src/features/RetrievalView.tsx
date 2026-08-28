@@ -12,7 +12,7 @@ import { ChevronDownIcon, EraserIcon, SendIcon, CopyIcon, SquareIcon } from 'luc
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { copyToClipboard } from '@/utils/clipboard'
-import type { QueryMode } from '@/api/lightrag'
+import type { QueryMode, SidecarAttachment } from '@/api/lightrag'
 
 // Distance from the bottom (px) within which a user's downward scroll re-enables
 // auto-follow. Wide enough to absorb streaming content growth between the user's
@@ -340,6 +340,24 @@ export default function RetrievalView() {
         })
       }, 100)
 
+      // Create a function to update sidecar attachments on the assistant message
+      const updateAssistantAttachments = (attachments: SidecarAttachment[]) => {
+        assistantMessage.attachments = attachments
+        setMessages((prev) => {
+          const newMessages = [...prev]
+          const lastMessage = newMessages[newMessages.length - 1]
+          if (lastMessage && lastMessage.id === assistantMessage.id) {
+            lastMessage.attachments = attachments
+          }
+          return newMessages
+        })
+        if (shouldFollowScrollRef.current) {
+          setTimeout(() => {
+            scrollToBottom()
+          }, 30)
+        }
+      }
+
       // Create a function to update the assistant's message
       const updateAssistantMessage = (chunk: string, isError?: boolean) => {
         // Record time-to-first-token on the very first content chunk.
@@ -486,6 +504,9 @@ export default function RetrievalView() {
             },
             (event) => {
               setQueryProgress(event)
+            },
+            (attachments) => {
+              updateAssistantAttachments(attachments)
             }
           )
           if (errorMessage) {
@@ -498,6 +519,9 @@ export default function RetrievalView() {
           const response = await queryText(queryParams, controller.signal)
           if (typeof response.response_time === 'number') {
             serverResponseTimeRef.current = response.response_time
+          }
+          if (response.attachments?.length) {
+            updateAssistantAttachments(response.attachments)
           }
           updateAssistantMessage(response.response)
         }

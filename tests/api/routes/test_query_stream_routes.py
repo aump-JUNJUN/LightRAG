@@ -269,6 +269,59 @@ class TestQueryStreamProtocolOrder:
         finally:
             sys.argv = original_argv
 
+    def test_attachments_in_non_streaming_ndjson(self):
+        """Non-streaming NDJSON includes attachments alongside references."""
+        original_argv = sys.argv.copy()
+        sys.argv = ["lightrag-server"]
+        from lightrag.api.config import parse_args
+        from lightrag.api.lightrag_server import create_app
+
+        args = parse_args()
+        mock_rag = MagicMock()
+
+        async def _fake_aquery(*a, **kw):
+            return {
+                "llm_response": {
+                    "is_streaming": False,
+                    "content": "test response",
+                },
+                "data": {
+                    "references": [{"reference_id": "1", "file_path": "/doc.pdf"}],
+                    "attachments": [
+                        {
+                            "im_id": "im-abc-0001",
+                            "doc_id": "doc-abc",
+                            "type": "drawing",
+                            "format": "jpg",
+                            "path": "a.blocks.assets/x.jpg",
+                        }
+                    ],
+                },
+            }
+
+        mock_rag.aquery_llm = MagicMock(side_effect=_fake_aquery)
+        with patch("lightrag.api.lightrag_server.LightRAG", return_value=mock_rag):
+            client = TestClient(create_app(args))
+
+        try:
+            response = client.post(
+                "/query/stream",
+                json={
+                    "query": "test",
+                    "mode": "mix",
+                    "include_references": True,
+                },
+            )
+            assert response.status_code == 200
+            lines = self._parse_ndjson(response.text)
+            assert len(lines) == 1
+            payload = lines[0]
+            assert payload["attachments"][0]["im_id"] == "im-abc-0001"
+            assert payload["references"][0]["reference_id"] == "1"
+            assert payload["response"] == "test response"
+        finally:
+            sys.argv = original_argv
+
     def test_progress_precedes_references_when_opted_in(self):
         """include_progress=True: progress lines appear before references."""
         client, original_argv = self._build_client_with_mock()
@@ -326,6 +379,99 @@ class TestQueryStreamProtocolOrder:
             lines = self._parse_ndjson(response.text)
             assert lines[-1] == {"error": "query failed"}
             assert not any("response_time" in item for item in lines)
+        finally:
+            sys.argv = original_argv
+
+    def test_deferred_attachments_after_response_chunks(self):
+        """PR-4 llm_select streaming: attachments follow response chunks."""
+        from lightrag.sidecar.query_attachments import wrap_present_drawings_stream
+
+        original_argv = sys.argv.copy()
+        sys.argv = ["lightrag-server"]
+        from lightrag.api.config import parse_args
+        from lightrag.api.lightrag_server import create_app
+
+        args = parse_args()
+        mock_rag = MagicMock()
+        mock_rag.text_chunks = MagicMock()
+        mock_rag.full_docs = MagicMock()
+        mock_rag._build_global_config.return_value = {
+            "attachment_present_mode": "llm_select",
+        }
+
+        async def _fake_aquery(*a, **kw):
+            raw = {
+                "data": {"references": [{"reference_id": "1", "file_path": "/doc.pdf"}]},
+                "metadata": {"deferred_attachment_enrich": True},
+            }
+
+            async def source():
+                yield "Answer "
+                yield "text"
+
+            stream = wrap_present_drawings_stream(
+                source(),
+                raw_data=raw,
+                whitelist=set(),
+            )
+
+            async def _finalize(text_chunks, full_docs, global_config):
+                return {
+                    "data": {
+                        "attachments": [
+                            {
+                                "im_id": "im-abc-0001",
+                                "doc_id": "doc-abc",
+                                "type": "drawing",
+                                "format": "jpg",
+                                "path": "a.blocks.assets/x.jpg",
+                            }
+                        ]
+                    },
+                    "metadata": {"deferred_attachment_enrich": False},
+                }
+
+            stream.finalize_attachments = MagicMock(side_effect=_finalize)
+
+            return {
+                "llm_response": {
+                    "is_streaming": True,
+                    "response_iterator": stream,
+                },
+                "data": raw["data"],
+                "metadata": raw["metadata"],
+            }
+
+        mock_rag.aquery_llm = MagicMock(side_effect=_fake_aquery)
+        with patch("lightrag.api.lightrag_server.LightRAG", return_value=mock_rag):
+            client = TestClient(create_app(args))
+
+        try:
+            response = client.post(
+                "/query/stream",
+                json={
+                    "query": "test",
+                    "mode": "mix",
+                    "include_references": True,
+                },
+            )
+            assert response.status_code == 200
+            lines = self._parse_ndjson(response.text)
+            assert lines[0] == {
+                "references": [{"reference_id": "1", "file_path": "/doc.pdf"}]
+            }
+            response_lines = [item for item in lines if "response" in item]
+            assert "".join(item["response"] for item in response_lines) == "Answer text"
+            attachment_lines = [item for item in lines if "attachments" in item]
+            assert len(attachment_lines) == 1
+            assert attachment_lines[0]["attachments"][0]["im_id"] == "im-abc-0001"
+            first_response_idx = next(
+                i for i, item in enumerate(lines) if "response" in item
+            )
+            first_attachment_idx = next(
+                i for i, item in enumerate(lines) if "attachments" in item
+            )
+            assert first_response_idx < first_attachment_idx
         finally:
             sys.argv = original_argv
 

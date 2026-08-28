@@ -23,6 +23,7 @@ from lightrag.constants import (
     MAX_ROLE_CHARS,
 )
 from lightrag.utils import logger
+from lightrag.sidecar.query_attachments import is_present_drawings_stream_wrapper
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -244,6 +245,24 @@ class ReferenceItem(BaseModel):
     )
 
 
+class AttachmentItem(BaseModel):
+    """Sidecar drawing attachment returned with query responses."""
+
+    im_id: str = Field(description="Drawing identifier (im-{doc_hash}-{seq})")
+    doc_id: str = Field(description="Source document identifier")
+    type: str = Field(description="Attachment modality, e.g. drawing")
+    format: str = Field(description="Asset file format, e.g. jpg")
+    path: str = Field(description="Relative path within the sidecar directory")
+    heading: Optional[str] = Field(
+        default=None,
+        description="Section heading from the source document",
+    )
+    title: Optional[str] = Field(
+        default=None,
+        description="Human-readable name from sidecar VLM analysis",
+    )
+
+
 class QueryResponse(BaseModel):
     response: str = Field(
         description="The generated response",
@@ -251,6 +270,10 @@ class QueryResponse(BaseModel):
     references: Optional[List[ReferenceItem]] = Field(
         default=None,
         description="Reference list (Disabled when include_references=False, /query/data always includes references.)",
+    )
+    attachments: Optional[List[AttachmentItem]] = Field(
+        default=None,
+        description="Sidecar drawing attachments keyed by im-id (empty list when none)",
     )
     response_time: Optional[float] = Field(
         default=None,
@@ -277,7 +300,10 @@ class StreamChunkResponse(BaseModel):
        ``include_references=True``), emitted once as the **first** line.
     2. ``response`` — LLM response content chunks (streaming) or the
        complete response (non-streaming).
-    3. ``error`` — error message if processing fails.
+    3. ``attachments`` — sidecar drawing metadata when PR-4 deferred enrich
+       completes after streaming; otherwise emitted before ``response`` when
+       pre-resolved attachments exist (v1.0 / non-streaming).
+    4. ``error`` — error message if processing fails.
 
     When the client opts in via ``include_progress=True``:
     ``progress`` lines are emitted **before** ``references``, so clients
@@ -289,6 +315,10 @@ class StreamChunkResponse(BaseModel):
     references: Optional[List[Dict[str, str]]] = Field(
         default=None,
         description="Reference list (only in first chunk when include_references=True)",
+    )
+    attachments: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Sidecar drawing attachments (emitted after references, before response chunks)",
     )
     response: Optional[str] = Field(
         default=None, description="Response content chunk or complete response"
@@ -306,6 +336,14 @@ class StreamChunkResponse(BaseModel):
     )
 
 
+def _attachments_from_result(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract sidecar attachments from an ``aquery_llm`` result payload."""
+    attachments = (result.get("data") or {}).get("attachments")
+    if isinstance(attachments, list):
+        return attachments
+    return []
+
+
 def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     # Fresh router per call. A module-level instance would accumulate
     # duplicate routes when the factory is invoked more than once in the
@@ -315,6 +353,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
     combined_auth = get_combined_auth_dependency(api_key)
 
+    # FastAPI："这个接口返回的数据长这样"。FastAPI 看到这个声明后，就知道该用什么规则来转换返回值。
     @router.post(
         "/query",
         response_model=QueryResponse,
@@ -528,6 +567,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             param.stream = False
             # Unified approach: always use aquery_llm for both cases
             start_time = time.perf_counter()
+            #aquery_llm 是 LightRAG 库层的核心函数，用于执行 LLM 查询
             result = await rag.aquery_llm(request.query, param=param)
             response_time = round(time.perf_counter() - start_time, 3)
 
@@ -535,6 +575,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             llm_response = result.get("llm_response", {})
             data = result.get("data", {})
             references = data.get("references", [])
+            attachments = _attachments_from_result(result)
 
             # Get the non-streaming response content
             response_content = llm_response.get("content", "")
@@ -566,15 +607,18 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Return response with or without references based on request
             if request.include_references:
+                #这几行把库层 result 拆出来的字段，拼成 QueryResponse，FastAPI 再把它序列化成 POST /query 的 HTTP JSON 响应。
                 return QueryResponse(
                     response=response_content,
                     references=references,
+                    attachments=attachments,
                     response_time=response_time,
                 )
             else:
                 return QueryResponse(
                     response=response_content,
                     references=None,
+                    attachments=attachments,
                     response_time=response_time,
                 )
         except Exception as e:
@@ -588,6 +632,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         include_chunk_content: bool,
         include_response_time: bool,
         start_time: float,
+        rag=None,
     ):
         """Shared async generator that yields NDJSON lines for streaming responses.
 
@@ -599,6 +644,13 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
         async def _generate():
             references = result.get("data", {}).get("references", [])
+            metadata = result.get("metadata") or {}
+            deferred_attachments = bool(metadata.get("deferred_attachment_enrich"))
+            attachments = (
+                []
+                if deferred_attachments
+                else _attachments_from_result(result)
+            )
             llm_response = result.get("llm_response", {})
 
             # Enrich references with chunk content if requested
@@ -622,9 +674,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 references = enriched_references
 
             if llm_response.get("is_streaming"):
-                # Streaming: references first, then response chunks
                 if include_references:
                     yield f"{json.dumps({'references': references})}\n"
+                if attachments and not deferred_attachments:
+                    yield f"{json.dumps({'attachments': attachments})}\n"
 
                 response_stream = llm_response.get("response_iterator")
                 if response_stream:
@@ -635,6 +688,30 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     except Exception as e:
                         logger.error(f"Streaming error: {str(e)}")
                         yield f"{json.dumps({'error': str(e)})}\n"
+
+                if (
+                    deferred_attachments
+                    and rag is not None
+                    and is_present_drawings_stream_wrapper(response_stream)
+                ):
+                    try:
+                        global_config = rag._build_global_config()
+                        enriched = await response_stream.finalize_attachments(
+                            rag.text_chunks,
+                            rag.full_docs,
+                            global_config,
+                        )
+                        final_attachments = (enriched.get("data") or {}).get(
+                            "attachments"
+                        ) or []
+                        if final_attachments:
+                            yield f"{json.dumps({'attachments': final_attachments})}\n"
+                    except Exception as e:
+                        logger.error(
+                            f"Deferred attachment enrich failed: {str(e)}",
+                            exc_info=True,
+                        )
+                        yield f"{json.dumps({'error': str(e)})}\n"
             else:
                 # Non-streaming: complete response in one message
                 response_content = llm_response.get("content", "")
@@ -644,6 +721,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 complete_response = {"response": response_content}
                 if include_references:
                     complete_response["references"] = references
+                if attachments:
+                    complete_response["attachments"] = attachments
 
                 yield f"{json.dumps(complete_response)}\n"
 
@@ -965,6 +1044,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             include_chunk_content=include_chunk_content,
                             include_response_time=True,
                             start_time=start_time,
+                            rag=rag,
                         )
                         async for line in stream_gen():
                             yield line
@@ -994,6 +1074,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     include_chunk_content=request.include_chunk_content,
                     include_response_time=False,
                     start_time=start_time,
+                    rag=rag,
                 )
 
                 return StreamingResponse(
