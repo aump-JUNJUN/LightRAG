@@ -55,7 +55,6 @@ from lightrag.utils import (
     apply_source_ids_limit,
     merge_source_ids,
     make_relation_chunk_key,
-    has_chunk_tracking_row,
     _cooperative_yield,
     wait_tasks_with_drain,
     performance_timing_log,
@@ -76,6 +75,13 @@ from lightrag.chunk_schema import (
     strip_internal_multimodal_markup_for_extraction,
 )
 from lightrag.prompt import PROMPTS, resolve_entity_extraction_prompt_profile
+from lightrag.sidecar.query_attachments import (
+    append_drawing_menu_to_sys_prompt,
+    apply_present_drawings_to_raw_data,
+    drawing_candidate_whitelist_from_raw_data,
+    is_llm_select_present_mode,
+    wrap_present_drawings_stream,
+)
 from lightrag.constants import (
     GRAPH_FIELD_SEP,
     DEFAULT_MAX_ENTITY_TOKENS,
@@ -90,7 +96,6 @@ from lightrag.constants import (
     DEFAULT_SUMMARY_LANGUAGE,
     SOURCE_IDS_LIMIT_METHOD_KEEP,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
-    RELATION_NO_EVIDENCE_SOURCE_IDS,
     DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
     DEFAULT_MAX_FILE_PATHS,
     DEFAULT_ENTITY_NAME_MAX_LENGTH,
@@ -2015,24 +2020,9 @@ async def _rebuild_single_relationship(
 
     # Same as _rebuild_single_entity: chunk_ids reach this function already
     # split and non-empty, so no merge_source_ids() normalization is needed.
-    #
-    # Drop the historical no-evidence placeholders here, once, for BOTH writes
-    # below: this list becomes the authoritative relation_chunks row, and its
-    # post-limit form becomes the edge's source_id. Purge carries a placeholder
-    # in from a legacy tracking row or edge source_id (it is not one of the
-    # deleted chunk IDs, so nothing subtracts it), and a later purge or audit
-    # would read it back out of tracking as a real surviving chunk.
-    normalized_chunk_ids = [
-        chunk_id
-        for chunk_id in chunk_ids
-        if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
-    ]
+    normalized_chunk_ids = chunk_ids
 
-    # Keyed on the INPUT being non-empty, not on the filtered result: a row whose
-    # only entry was a placeholder must be rewritten EMPTY -- authoritative "this
-    # relation tracks no chunks" under the presence model -- rather than left
-    # holding the placeholder because the write was skipped.
-    if relation_chunks_storage is not None and chunk_ids:
+    if relation_chunks_storage is not None and normalized_chunk_ids:
         storage_key = make_relation_chunk_key(src, tgt)
         await relation_chunks_storage.upsert(
             {
@@ -2143,25 +2133,6 @@ async def _rebuild_single_relationship(
     )
 
     weight = sum(weights) if weights else current_relationship.get("weight", 1.0)
-    # A rebuilt relation must not fall below its evidence floor: limited_chunk_ids
-    # becomes the edge's source_id, while cached fragments only cover those
-    # surviving chunks whose extraction cache is still present (none at all on the
-    # degraded path). Their summed weight can therefore under-count the evidence
-    # and mint exactly the rows relation edits later refuse. Count the post-limit
-    # list, matching _merge_edges_then_upsert and the source_id actually stored on
-    # the edge.
-    #
-    # This is a floor, not boost preservation: a rebuild that found fragments
-    # re-derives weight from them, exactly as it re-derives description and
-    # keywords, so weight follows evidence DOWN as a purge removes chunks and an
-    # edit_relation boost is not carried across. Folding the stored scalar into
-    # the max would freeze weight at its pre-purge value forever, since the
-    # scalar cannot be decomposed into evidence and boost. The degraded path has
-    # nothing to re-derive from, so it seeds ``weights`` with the stored value
-    # above and the boost survives there.
-    # limited_chunk_ids is derived from the placeholder-filtered list above, so
-    # every entry here already counts as real evidence.
-    weight = max(float(weight), float(len(set(limited_chunk_ids))))
 
     # Generate final description from relations or fallback to current
     if degraded:
@@ -2451,22 +2422,16 @@ async def _merge_nodes_then_upsert(
         new_source_ids = [dp["source_id"] for dp in nodes_data if dp.get("source_id")]
 
         existing_full_source_ids = []
-        has_tracking_row = False
         if entity_chunks_storage is not None:
             stored_chunks = await entity_chunks_storage.get_by_id(entity_name)
-            # Row presence by schema, never list truthiness (see
-            # has_chunk_tracking_row): a present-but-empty row is authoritative
-            # and must NOT be reseeded from the graph node's source_id, which is
-            # a truncated view that may still name purged chunks.
-            has_tracking_row = has_chunk_tracking_row(stored_chunks)
-            if has_tracking_row:
+            if stored_chunks and isinstance(stored_chunks, dict):
                 existing_full_source_ids = [
                     chunk_id
                     for chunk_id in stored_chunks.get("chunk_ids", [])
                     if chunk_id
                 ]
 
-        if not has_tracking_row:
+        if not existing_full_source_ids:
             existing_full_source_ids = [
                 chunk_id for chunk_id in already_source_ids if chunk_id
             ]
@@ -2816,35 +2781,18 @@ async def _merge_edges_then_upsert(
 
         storage_key = make_relation_chunk_key(src_id, tgt_id)
         existing_full_source_ids = []
-        has_tracking_row = False
         if relation_chunks_storage is not None:
             stored_chunks = await relation_chunks_storage.get_by_id(storage_key)
-            # Row presence by schema, never list truthiness (see
-            # has_chunk_tracking_row): a present-but-empty row is authoritative
-            # and must NOT be reseeded from the graph edge's source_id, which is
-            # a truncated view that may still name purged chunks.
-            has_tracking_row = has_chunk_tracking_row(stored_chunks)
-            if has_tracking_row:
-                # relation_chunks is the authoritative chunk list, so a
-                # historical no-evidence placeholder must never enter it: purge
-                # and audit would read it back as a real surviving chunk. Filter
-                # it out of BOTH baselines -- the stored row (repairing a legacy
-                # row on this merge) and, below, the legacy edge's own source_id
-                # used when no row exists. Filtering leaves an all-placeholder
-                # row empty, which stays authoritative here: the edge cannot own
-                # real chunks that tracking never recorded, so there is nothing
-                # to reseed.
+            if stored_chunks and isinstance(stored_chunks, dict):
                 existing_full_source_ids = [
                     chunk_id
                     for chunk_id in stored_chunks.get("chunk_ids", [])
-                    if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
+                    if chunk_id
                 ]
 
-        if not has_tracking_row:
+        if not existing_full_source_ids:
             existing_full_source_ids = [
-                chunk_id
-                for chunk_id in already_source_ids
-                if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
+                chunk_id for chunk_id in already_source_ids if chunk_id
             ]
 
         # 2. Merge new source ids with existing ones
@@ -2948,17 +2896,6 @@ async def _merge_edges_then_upsert(
             ]
             + already_weights
         )
-        # Repair legacy/manual rows that predate the shared weight contract:
-        # every distinct real source contributes a baseline of 1, while an
-        # existing larger weight remains an optional importance boost.
-        evidence_count = len(
-            {
-                source
-                for source in source_ids
-                if source and source not in RELATION_NO_EVIDENCE_SOURCE_IDS
-            }
-        )
-        weight = max(float(weight), float(evidence_count))
 
         # 6.2 Finalize keywords by merging existing and new keywords
         all_keywords = set()
@@ -3206,25 +3143,19 @@ async def _merge_edges_then_upsert(
 
                 # 1. Get existing full source_ids from entity_chunks_storage
                 existing_full_source_ids = []
-                has_tracking_row = False
                 if entity_chunks_storage is not None:
                     stored_chunks = await entity_chunks_storage.get_by_id(
                         need_insert_id
                     )
-                    # Row presence by schema, never list truthiness (see
-                    # has_chunk_tracking_row): a present-but-empty row is
-                    # authoritative and must NOT be reseeded from the graph
-                    # node's possibly-stale source_id.
-                    has_tracking_row = has_chunk_tracking_row(stored_chunks)
-                    if has_tracking_row:
+                    if stored_chunks and isinstance(stored_chunks, dict):
                         existing_full_source_ids = [
                             chunk_id
                             for chunk_id in stored_chunks.get("chunk_ids", [])
                             if chunk_id
                         ]
 
-                # If no tracking row exists at all, fall back to graph database
-                if not has_tracking_row:
+                # If not in entity_chunks_storage, get from graph database
+                if not existing_full_source_ids:
                     if existing_node.get("source_id"):
                         existing_full_source_ids = existing_node["source_id"].split(
                             GRAPH_FIELD_SEP
@@ -4513,6 +4444,7 @@ async def kg_query(
     system_prompt: str | None = None,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    full_docs_db: BaseKVStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -4528,6 +4460,7 @@ async def kg_query(
         hashing_kv: Cache storage
         system_prompt: System prompt
         chunks_vdb: Document chunks vector database
+        full_docs_db: Full document storage for sidecar drawing menu / attachments
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -4555,12 +4488,15 @@ async def kg_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
+
+    # Extract high- and low-level keywords through the configured query LLM binding.
     hl_keywords, ll_keywords = await get_keywords_from_query(
         query, query_param, global_config, hashing_kv
     )
 
     logger.debug(f"High-level keywords: {hl_keywords}")
     logger.debug(f"Low-level  keywords: {ll_keywords}")
+
 
     # Handle empty keywords
     if ll_keywords == [] and query_param.mode in ["local", "hybrid", "mix"]:
@@ -4574,10 +4510,12 @@ async def kg_query(
         else:
             return QueryResult(content=PROMPTS["fail_response"])
 
+
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
     hl_keywords_str = ", ".join(hl_keywords) if hl_keywords else ""
 
-    # Build query context (unified interface)
+
+    # Build query context via the unified 4-stage pipeline (search → truncate → merge → format).
     context_result = await _build_query_context(
         query,
         ll_keywords_str,
@@ -4597,6 +4535,7 @@ async def kg_query(
 
     # Return different content based on query parameters
     if query_param.only_need_context and not query_param.only_need_prompt:
+        # Context-only mode: return assembled retrieval context without generating an answer.
         return QueryResult(
             content=context_result.context, raw_data=context_result.raw_data
         )
@@ -4615,12 +4554,26 @@ async def kg_query(
         user_prompt=user_prompt,
         context_data=context_result.context,
     )
+    raw_data = context_result.raw_data
+
+    sys_prompt = await append_drawing_menu_to_sys_prompt(
+        sys_prompt,
+        raw_data,
+        text_chunks_db,
+        full_docs_db,
+        global_config,
+    )
+    drawing_menu_cache_key = ""
+    if is_llm_select_present_mode(global_config):
+        drawing_menu_cache_key = ",".join(
+            sorted(drawing_candidate_whitelist_from_raw_data(raw_data))
+        )
 
     user_query = query
 
     if query_param.only_need_prompt:
         prompt_content = "\n\n".join([sys_prompt, "---User Query---", user_query])
-        return QueryResult(content=prompt_content, raw_data=context_result.raw_data)
+        return QueryResult(content=prompt_content, raw_data=raw_data)
 
     # Call LLM
     tokenizer: Tokenizer = global_config["tokenizer"]
@@ -4653,6 +4606,7 @@ async def kg_query(
         query_param.user_prompt or "",
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        drawing_menu_cache_key,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -4670,6 +4624,9 @@ async def kg_query(
     else:
         if progress_callback:
             await progress_callback(QueryProgress.GENERATING_RESPONSE)
+
+
+        # Invoke the query LLM (streaming optional) to produce the final assistant answer.
         response = await use_model_func(
             user_query,
             system_prompt=sys_prompt,
@@ -4677,6 +4634,7 @@ async def kg_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+
 
         if (
             answer_cache_kv
@@ -4712,7 +4670,8 @@ async def kg_query(
                 ),
             )
 
-    # Return unified result based on actual response type
+    whitelist = drawing_candidate_whitelist_from_raw_data(raw_data)
+
     if isinstance(response, str):
         # Non-streaming response (string)
         if len(response) > len(sys_prompt):
@@ -4726,12 +4685,30 @@ async def kg_query(
                 .strip()
             )
 
-        return QueryResult(content=response, raw_data=context_result.raw_data)
+        if is_llm_select_present_mode(global_config):
+            response = apply_present_drawings_to_raw_data(
+                raw_data,
+                response,
+                whitelist=whitelist,
+            )
+
+        return QueryResult(content=response, raw_data=raw_data)
     else:
-        # Streaming response (AsyncIterator)
+        stream_iter = response
+        if is_llm_select_present_mode(global_config):
+            metadata = raw_data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                raw_data["metadata"] = metadata
+            metadata["deferred_attachment_enrich"] = True
+            stream_iter = wrap_present_drawings_stream(
+                response,
+                raw_data=raw_data,
+                whitelist=whitelist,
+            )
         return QueryResult(
-            response_iterator=response,
-            raw_data=context_result.raw_data,
+            response_iterator=stream_iter,
+            raw_data=raw_data,
             is_streaming=True,
         )
 
@@ -5784,7 +5761,7 @@ async def _build_query_context(
         logger.warning("Query is empty, skipping context building")
         return None
 
-    # Stage 1: Pure search
+    # Stage 1: graph + vector search over entities, relations, and tracked chunks.
     search_result = await _perform_kg_search(
         query,
         ll_keywords,
@@ -5805,14 +5782,15 @@ async def _build_query_context(
             if not search_result["chunk_tracking"]:
                 return None
 
-    # Stage 2: Apply token truncation for LLM efficiency
+    # Stage 2: trim entity/relation payloads so the prompt stays within token limits.
     truncation_result = await _apply_token_truncation(
         search_result,
         query_param,
         text_chunks_db.global_config,
     )
 
-    # Stage 3: Merge chunks using filtered entities/relations
+
+    # Stage 3: merge graph hits with vector chunk hits into one ordered chunk list.
     merged_chunks = await _merge_all_chunks(
         filtered_entities=truncation_result["filtered_entities"],
         filtered_relations=truncation_result["filtered_relations"],
@@ -5833,8 +5811,7 @@ async def _build_query_context(
     ):
         return None
 
-    # Stage 4: Build final LLM context with dynamic token processing
-    # _build_context_str now always returns tuple[str, dict]
+    # Stage 4: render the final LLM context string plus structured raw_data for downstream enrich.
     context, raw_data = await _build_context_str(
         entities_context=truncation_result["entities_context"],
         relations_context=truncation_result["relations_context"],
@@ -6489,6 +6466,7 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     progress_callback: ProgressCallback | None = None,
+    full_docs_db: BaseKVStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute naive query and return unified QueryResult object.
@@ -6640,6 +6618,19 @@ async def naive_query(
         content_data=context_content,
     )
 
+    sys_prompt = await append_drawing_menu_to_sys_prompt(
+        sys_prompt,
+        raw_data,
+        text_chunks_db,
+        full_docs_db,
+        global_config,
+    )
+    drawing_menu_cache_key = ""
+    if is_llm_select_present_mode(global_config):
+        drawing_menu_cache_key = ",".join(
+            sorted(drawing_candidate_whitelist_from_raw_data(raw_data))
+        )
+
     user_query = query
 
     if query_param.only_need_prompt:
@@ -6661,6 +6652,7 @@ async def naive_query(
         query_param.user_prompt or "",
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        drawing_menu_cache_key,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -6714,7 +6706,8 @@ async def naive_query(
                 ),
             )
 
-    # Return unified result based on actual response type
+    whitelist = drawing_candidate_whitelist_from_raw_data(raw_data)
+
     if isinstance(response, str):
         # Non-streaming response (string)
         if len(response) > len(sys_prompt):
@@ -6729,9 +6722,29 @@ async def naive_query(
                 .strip()
             )
 
+        if is_llm_select_present_mode(global_config):
+            response = apply_present_drawings_to_raw_data(
+                raw_data,
+                response,
+                whitelist=whitelist,
+            )
+
         return QueryResult(content=response, raw_data=raw_data)
     else:
-        # Streaming response (AsyncIterator)
+        stream_iter = response
+        if is_llm_select_present_mode(global_config):
+            metadata = raw_data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                raw_data["metadata"] = metadata
+            metadata["deferred_attachment_enrich"] = True
+            stream_iter = wrap_present_drawings_stream(
+                response,
+                raw_data=raw_data,
+                whitelist=whitelist,
+            )
         return QueryResult(
-            response_iterator=response, raw_data=raw_data, is_streaming=True
+            response_iterator=stream_iter,
+            raw_data=raw_data,
+            is_streaming=True,
         )
