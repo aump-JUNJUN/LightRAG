@@ -20,6 +20,8 @@ import { oneLight, oneDark } from 'react-syntax-highlighter/dist/cjs/styles/pris
 import { LoaderIcon, ChevronDownIcon, ClockIcon, ZapIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { MessageAttachments } from './MessageAttachments'
+
 // KaTeX configuration options interface
 interface KaTeXOptions {
   errorColor?: string;
@@ -301,6 +303,9 @@ export const ChatMessage = ({
       {/* Once answer text has started, the timing row follows at the end of
           the answer (progress is already hidden by then). */}
       {hasContent && timingRow}
+      {message.role === 'assistant' && message.attachments && message.attachments.length > 0 && (
+        <MessageAttachments attachments={message.attachments} />
+      )}
       {/* User-terminated hint - response may be incomplete */}
       {message.isAborted && (
         <div className="mt-1 text-xs italic text-muted-foreground">
