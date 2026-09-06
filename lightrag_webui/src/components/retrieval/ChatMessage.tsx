@@ -21,6 +21,7 @@ import { LoaderIcon, ChevronDownIcon, ClockIcon, ZapIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { MessageAttachments } from './MessageAttachments'
+import { splitOffUndeclaredFigures } from '@/utils/offUndeclaredFigures'
 
 // KaTeX configuration options interface
 interface KaTeXOptions {
@@ -68,6 +69,7 @@ export const ChatMessage = ({
   const { theme } = useTheme()
   const [katexPlugin, setKatexPlugin] = useState<((options?: KaTeXOptions) => any) | null>(null)
   const [isThinkingExpanded, setIsThinkingExpanded] = useState<boolean>(false)
+  const [isOffFiguresExpanded, setIsOffFiguresExpanded] = useState(false)
 
   // Directly use props passed from the parent.
   const { thinkingContent, displayContent, thinkingTime, responseTime, firstTokenTime, isThinking } = message
@@ -86,6 +88,9 @@ export const ChatMessage = ({
     if (isThinking) {
       setIsThinkingExpanded(false)
     }
+    if (previousThinkingState.messageId !== message.id) {
+      setIsOffFiguresExpanded(false)
+    }
   }
 
   // The content to display is now non-ambiguous.
@@ -95,6 +100,14 @@ export const ChatMessage = ({
   const finalDisplayContent = message.role === 'user'
     ? message.content
     : (displayContent !== undefined ? displayContent : (message.content || ''))
+
+  const offFiguresSplit = useMemo(
+    () =>
+      message.role === 'assistant' && finalDisplayContent
+        ? splitOffUndeclaredFigures(finalDisplayContent)
+        : null,
+    [message.role, finalDisplayContent]
+  )
 
   // Load KaTeX rehype plugin dynamically
   // Note: KaTeX extensions (mhchem, copy-tex) are imported statically in main.tsx
@@ -290,16 +303,71 @@ export const ChatMessage = ({
           100ms stopwatch re-render (which only changes the timing row) does NOT
           re-run the markdown / syntax-highlight / KaTeX pipeline over the whole
           answer — it re-renders only when content/theme/latex/role change. */}
-      {finalDisplayContent && (
-        <MessageMarkdown
-          content={finalDisplayContent}
-          components={mainMarkdownComponents}
-          katexPlugin={katexPlugin}
-          theme={theme}
-          latexRendered={message.latexRendered ?? true}
-          role={message.role}
-        />
-      )}
+      {finalDisplayContent &&
+        (offFiguresSplit ? (
+          <>
+            <MessageMarkdown
+              content={offFiguresSplit.beforeAndMarker}
+              components={mainMarkdownComponents}
+              katexPlugin={katexPlugin}
+              theme={theme}
+              latexRendered={message.latexRendered ?? true}
+              role={message.role}
+            />
+            <button
+              type="button"
+              className="mt-2 mb-1 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+              onClick={() => setIsOffFiguresExpanded((v) => !v)}
+            >
+              <ChevronDownIcon
+                className={`size-3.5 shrink-0 transition-transform ${isOffFiguresExpanded ? 'rotate-180' : ''}`}
+              />
+              {isOffFiguresExpanded
+                ? t(
+                    'retrievePanel.chatMessage.collapseRetrievedFigures',
+                    'Hide retrieved figures'
+                  )
+                : t(
+                    'retrievePanel.chatMessage.expandRetrievedFigures',
+                    'Show {{count}} retrieved figures',
+                    {
+                      count: offFiguresSplit.foldedLines
+                        .split('\n')
+                        .filter((line) => line.trim()).length
+                    }
+                  )}
+            </button>
+            {isOffFiguresExpanded && (
+              <MessageMarkdown
+                content={offFiguresSplit.foldedLines}
+                components={mainMarkdownComponents}
+                katexPlugin={katexPlugin}
+                theme={theme}
+                latexRendered={message.latexRendered ?? true}
+                role={message.role}
+              />
+            )}
+            {offFiguresSplit.after.trim() !== '' && (
+              <MessageMarkdown
+                content={offFiguresSplit.after}
+                components={mainMarkdownComponents}
+                katexPlugin={katexPlugin}
+                theme={theme}
+                latexRendered={message.latexRendered ?? true}
+                role={message.role}
+              />
+            )}
+          </>
+        ) : (
+          <MessageMarkdown
+            content={finalDisplayContent}
+            components={mainMarkdownComponents}
+            katexPlugin={katexPlugin}
+            theme={theme}
+            latexRendered={message.latexRendered ?? true}
+            role={message.role}
+          />
+        ))}
       {/* Once answer text has started, the timing row follows at the end of
           the answer (progress is already hidden by then). */}
       {hasContent && timingRow}
