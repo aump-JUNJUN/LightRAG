@@ -139,7 +139,10 @@ class TestGoldenLlmSelect:
         raw = _dimension_retrieval_raw()
         llm_text = (
             f"部分螺纹螺钉的型式应按图 1～图 4 规定。\n\n"
-            f"<present_drawings>{_IM_0001},{_IM_0003}</present_drawings>"
+            f"<present_drawings>\n"
+            f"- [a] {_IM_0001}\n"
+            f"- [c] {_IM_0003}\n"
+            f"</present_drawings>"
         )
 
         clean, attachments = await _run_llm_select_pipeline(
@@ -150,6 +153,7 @@ class TestGoldenLlmSelect:
 
         assert _GOLDEN_DIMENSIONS_QUERY.startswith("部分螺纹螺钉")
         assert "<present_drawings>" not in clean
+        assert f"- [a] {_IM_0001}" in clean
         assert len(attachments) == 2
         im_ids = {item["im_id"] for item in attachments}
         assert im_ids == {_IM_0001, _IM_0003}
@@ -212,7 +216,7 @@ class TestGoldenLlmSelect:
             FakeFullDocs(gb_t_sidecar_uri),
         )
         raw["metadata"] = {"drawing_candidate_whitelist": sorted(whitelist)}
-        clean, selected = parse_present_drawings("Answer without machine tag.")
+        clean, selected, _labels = parse_present_drawings("Answer without machine tag.")
         assert selected == []
         assert clean == "Answer without machine tag."
 

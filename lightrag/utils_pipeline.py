@@ -1200,10 +1200,13 @@ def sidecar_uri_for(parsed_artifact_dir: Path | str) -> str:
 
     The result always ends with ``/`` so a reader can distinguish a directory
     from a file at the URI level. Non-ASCII characters are percent-encoded.
+
+    Uses ``file:///`` with forward slashes (``E:/…`` on Windows) so
+    :func:`resolve_sidecar_uri` round-trips via ``urlsplit().path``.
     """
     p = Path(parsed_artifact_dir).resolve()
-    encoded = quote(str(p), safe="/")
-    return f"file://{encoded}/"
+    encoded = quote(p.as_posix(), safe="/:")
+    return f"file:///{encoded}/"
 
 
 def resolve_sidecar_uri(uri: str | None) -> Path | None:
@@ -1211,6 +1214,10 @@ def resolve_sidecar_uri(uri: str | None) -> Path | None:
 
     Returns None for the unknown sentinel, empty input, or any non-``file://``
     scheme (remote schemes will get their own resolvers).
+
+    Accepts canonical ``file:///E:/path/`` URIs and legacy Windows URIs where
+    ``sidecar_uri_for`` placed the encoded path in ``netloc``
+    (``file://E%3A%5Cpath/``).
     """
     if not uri or uri == SIDECAR_LOCATION_UNKNOWN:
         return None
@@ -1218,8 +1225,19 @@ def resolve_sidecar_uri(uri: str | None) -> Path | None:
     if parts.scheme != "file":
         return None
     path_str = unquote(parts.path)
+    if (not path_str or path_str == "/") and parts.netloc:
+        path_str = unquote(parts.netloc)
+    elif (
+        path_str.startswith("/")
+        and len(path_str) >= 3
+        and path_str[2] == ":"
+    ):
+        # file:///E:/path/ → E:/path/
+        path_str = path_str[1:]
     if path_str.endswith("/") and len(path_str) > 1:
         path_str = path_str[:-1]
+    if not path_str or path_str == "/":
+        return None
     return Path(path_str)
 
 

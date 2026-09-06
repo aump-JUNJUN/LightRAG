@@ -6601,6 +6601,10 @@ def convert_to_user_format(
             "file_path": chunk.get("file_path", "unknown_source"),
             "chunk_id": chunk.get("chunk_id", ""),
         }
+        # llm_select Index: pass through letter labels (e.g. ["a","c"] or []).
+        # off mode strips figure_ids before API chunks; omit when absent.
+        if "figure_ids" in chunk:
+            chunk_data["figure_ids"] = chunk.get("figure_ids") or []
         formatted_chunks.append(chunk_data)
 
     logger.debug(
@@ -6695,7 +6699,11 @@ def generate_reference_list_from_chunks(
     return reference_list, updated_chunks
 
 
-def render_chunks_context_text(chunks_with_reference_ids: list[dict]) -> str:
+def render_chunks_context_text(
+    chunks_with_reference_ids: list[dict],
+    *,
+    include_figure_ids: bool = False,
+) -> str:
     """Render the exact chunk-context text sent to the LLM.
 
     ``chunks_with_reference_ids`` must already carry ``reference_id`` — the
@@ -6704,6 +6712,10 @@ def render_chunks_context_text(chunks_with_reference_ids: list[dict]) -> str:
     ``{reference_id, content, content_headings?}`` and serializes it, one JSON
     object per line, so that any token-budget check done against this exact
     call sequence matches what callers go on to send downstream verbatim.
+
+    When ``include_figure_ids`` is True (llm_select only), each line also
+    includes ``figure_ids`` (letter labels from Index; use ``[]`` when none).
+    Default False keeps stock / off prompt shape unchanged.
     """
     chunks_context = []
     for chunk in chunks_with_reference_ids:
@@ -6713,6 +6725,10 @@ def render_chunks_context_text(chunks_with_reference_ids: list[dict]) -> str:
         }
         if chunk.get("content_headings"):
             entry["content_headings"] = chunk["content_headings"]
+        # llm_select: always emit figure_ids (including []) so the model can
+        # correlate Document Chunks with Figure List. off: leave unset.
+        if include_figure_ids:
+            entry["figure_ids"] = chunk.get("figure_ids") or []
         chunks_context.append(entry)
     return "\n".join(
         json.dumps(text_unit, ensure_ascii=False) for text_unit in chunks_context

@@ -76,11 +76,15 @@ from lightrag.chunk_schema import (
 )
 from lightrag.prompt import PROMPTS, resolve_entity_extraction_prompt_profile
 from lightrag.sidecar.query_attachments import (
-    append_drawing_menu_to_sys_prompt,
+    apply_index_figures_to_raw_data,
+    apply_off_references_append_to_response,
     apply_present_drawings_to_raw_data,
+    audit_after_index_figures,
     drawing_candidate_whitelist_from_raw_data,
+    index_figures_on_chunks,
     is_llm_select_present_mode,
     wrap_present_drawings_stream,
+    wrap_off_references_stream,
 )
 from lightrag.constants import (
     GRAPH_FIELD_SEP,
@@ -4432,6 +4436,15 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+def _stash_user_query_in_raw_data(raw_data: dict[str, Any], user_query: str) -> None:
+    """Persist the user query on ``raw_data`` metadata for audit / API consumers."""
+    metadata = raw_data.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        raw_data["metadata"] = metadata
+    metadata["query"] = user_query
+
+
 async def kg_query(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -4446,6 +4459,7 @@ async def kg_query(
     progress_callback: ProgressCallback | None = None,
     full_docs_db: BaseKVStorage | None = None,
 ) -> QueryResult | None:
+    
     """
     Execute knowledge graph query and return unified QueryResult object.
 
@@ -4460,7 +4474,7 @@ async def kg_query(
         hashing_kv: Cache storage
         system_prompt: System prompt
         chunks_vdb: Document chunks vector database
-        full_docs_db: Full document storage for sidecar drawing menu / attachments
+        full_docs_db: Full document storage for sidecar figure Index / attachments
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -4477,6 +4491,9 @@ async def kg_query(
 
         Returns None when no relevant context could be constructed for the query.
     """
+
+
+    
     if not query:
         return QueryResult(content=PROMPTS["fail_response"])
 
@@ -4527,6 +4544,7 @@ async def kg_query(
         query_param,
         chunks_vdb,
         progress_callback=progress_callback,
+        full_docs_db=full_docs_db,
     )
 
     if context_result is None:
@@ -4547,8 +4565,13 @@ async def kg_query(
         else "Multiple Paragraphs"
     )
 
+    
     # Build system prompt
-    sys_prompt_temp = system_prompt if system_prompt else PROMPTS["rag_response"]
+    llm_select = is_llm_select_present_mode(global_config)
+    default_sys = (
+        PROMPTS["rag_response_llm_select"] if llm_select else PROMPTS["rag_response"]
+    )
+    sys_prompt_temp = system_prompt if system_prompt else default_sys
     sys_prompt = sys_prompt_temp.format(
         response_type=response_type,
         user_prompt=user_prompt,
@@ -4556,20 +4579,14 @@ async def kg_query(
     )
     raw_data = context_result.raw_data
 
-    sys_prompt = await append_drawing_menu_to_sys_prompt(
-        sys_prompt,
-        raw_data,
-        text_chunks_db,
-        full_docs_db,
-        global_config,
-    )
+    user_query = query
+    _stash_user_query_in_raw_data(raw_data, user_query)
+
     drawing_menu_cache_key = ""
-    if is_llm_select_present_mode(global_config):
+    if llm_select:
         drawing_menu_cache_key = ",".join(
             sorted(drawing_candidate_whitelist_from_raw_data(raw_data))
         )
-
-    user_query = query
 
     if query_param.only_need_prompt:
         prompt_content = "\n\n".join([sys_prompt, "---User Query---", user_query])
@@ -4691,6 +4708,10 @@ async def kg_query(
                 response,
                 whitelist=whitelist,
             )
+        else:
+            response, _ = apply_off_references_append_to_response(
+                response, raw_data, global_config
+            )
 
         return QueryResult(content=response, raw_data=raw_data)
     else:
@@ -4705,6 +4726,16 @@ async def kg_query(
                 response,
                 raw_data=raw_data,
                 whitelist=whitelist,
+            )
+        else:
+            metadata = raw_data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                raw_data["metadata"] = metadata
+            metadata["deferred_off_references_append"] = True
+            stream_iter = wrap_off_references_stream(
+                response,
+                raw_data=raw_data,
             )
         return QueryResult(
             response_iterator=stream_iter,
@@ -5570,11 +5601,35 @@ async def _build_context_str(
     entity_id_to_original: dict = None,
     relation_id_to_original: dict = None,
     progress_callback: ProgressCallback | None = None,
+    text_chunks_db: BaseKVStorage | None = None,
+    full_docs_db: BaseKVStorage | None = None,
 ) -> tuple[str, dict[str, Any]]:
+
     """
     Build the final LLM context string with token processing.
     This includes dynamic token calculation and final chunk truncation.
+
+    Figure indexing (parallel to document references)
+    ---------------------------------------------
+    After ``generate_reference_list_from_chunks`` assigns ``reference_id`` and
+    builds the Reference Document List, this function also calls
+    ``index_figures_on_chunks`` (needs ``text_chunks_db`` + ``full_docs_db``):
+
+    - Each truncated chunk may get ``figure_ids`` (letter labels ``a``/``b``/…).
+    - In ``llm_select`` mode the context template is
+      ``kg_query_context_llm_select``, chunks are rendered with
+      ``include_figure_ids=True``, and ``figure_list_str`` is injected (like
+      ``reference_list_str``).
+    - ``apply_index_figures_to_raw_data`` stores whitelist /
+      ``figure_reference_lines`` on ``raw_data`` for declare filtering and
+      off-mode References append. In ``off`` mode letters are not shown in
+      the LLM chunk JSON (only kept for server-side append).
+
+    Replaces the older PR-4 path that appended a drawing menu onto the system
+    prompt from ``kg_query`` after context was built.
+
     """
+
     tokenizer = global_config.get("tokenizer")
     if not tokenizer:
         logger.error("Missing tokenizer, cannot build LLM context")
@@ -5597,12 +5652,27 @@ async def _build_context_str(
         global_config.get("max_total_tokens", DEFAULT_MAX_TOTAL_TOKENS),
     )
 
-    # Get the system prompt template from PROMPTS or global_config
-    sys_prompt_template = global_config.get(
-        "system_prompt_template", PROMPTS["rag_response"]
-    )
+    # Figure path: choose llm_select vs off templates (Figure List only in llm_select).
+    llm_select = is_llm_select_present_mode(global_config)
 
-    kg_context_template = PROMPTS["kg_query_context"]
+    # Get the system prompt template from PROMPTS or global_config
+    if llm_select:
+        sys_prompt_template = global_config.get(
+            "system_prompt_template", PROMPTS["rag_response_llm_select"]
+        )
+        if sys_prompt_template == PROMPTS["rag_response"]:
+            sys_prompt_template = PROMPTS["rag_response_llm_select"]
+    else:
+        sys_prompt_template = global_config.get(
+            "system_prompt_template", PROMPTS["rag_response"]
+        )
+
+    # llm_select context template includes a Figure List slot (parallel to references).
+    kg_context_template = (
+        PROMPTS["kg_query_context_llm_select"]
+        if llm_select
+        else PROMPTS["kg_query_context"]
+    )
     user_prompt = query_param.user_prompt if query_param.user_prompt else ""
     response_type = (
         query_param.response_type
@@ -5618,11 +5688,13 @@ async def _build_context_str(
     )
 
     # Calculate preliminary kg context tokens
+    # Include empty figure_list_str in the budget when llm_select is on.
     pre_kg_context = kg_context_template.format(
         entities_str=entities_str,
         relations_str=relations_str,
         text_chunks_str="",
         reference_list_str="",
+        **({"figure_list_str": ""} if llm_select else {}),
     )
     kg_context_tokens = await acount_tokens(tokenizer, pre_kg_context)
 
@@ -5661,9 +5733,21 @@ async def _build_context_str(
         truncated_chunks
     )
 
+    # Parallel to references: assign letter labels / Figure List on truncated chunks.
+    index_result = await index_figures_on_chunks(
+        truncated_chunks,
+        text_chunks_db,
+        full_docs_db,
+    )
+    truncated_chunks = index_result.chunks
+    figure_list_str = index_result.figure_list_str if llm_select else ""
+
     # Rebuild chunks_context with truncated chunks
-    # The actual tokens may be slightly less than available_chunk_tokens due to deduplication logic
-    text_units_str = render_chunks_context_text(truncated_chunks)
+    # llm_select: serialize figure_ids on each chunk JSON line (like reference_id).
+    text_units_str = render_chunks_context_text(
+        truncated_chunks,
+        include_figure_ids=llm_select,
+    )
     chunks_context = [
         {"reference_id": chunk["reference_id"], "content": chunk["content"]}
         for chunk in truncated_chunks
@@ -5710,11 +5794,13 @@ async def _build_context_str(
         if chunk_tracking_log:
             logger.info(f"Final chunks S+F/O: {' '.join(chunk_tracking_log)}")
 
+    # Inject Figure List beside Reference Document List when llm_select.
     result = kg_context_template.format(
         entities_str=entities_str,
         relations_str=relations_str,
         text_chunks_str=text_units_str,
         reference_list_str=reference_list_str,
+        **({"figure_list_str": figure_list_str} if llm_select else {}),
     )
 
     # Always return both context and complete data structure (unified approach)
@@ -5729,6 +5815,12 @@ async def _build_context_str(
         query_param.mode,
         entity_id_to_original,
         relation_id_to_original,
+    )
+    # Persist index metadata (whitelist / figure_reference_lines); strip
+    # figure_ids from API chunks when off.
+    apply_index_figures_to_raw_data(final_data, index_result, llm_select=llm_select)
+    await audit_after_index_figures(
+        final_data, text_chunks_db, index_result, query=query
     )
     final_data_payload = final_data.get("data", {})
     logger.debug(
@@ -5749,11 +5841,11 @@ async def _build_query_context(
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    full_docs_db: BaseKVStorage | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
     1. Search -> 2. Truncate -> 3. Merge chunks -> 4. Build LLM context
-
     Returns unified QueryContextResult containing both context and raw_data.
     """
 
@@ -5812,6 +5904,7 @@ async def _build_query_context(
         return None
 
     # Stage 4: render the final LLM context string plus structured raw_data for downstream enrich.
+    # _build_context_str can index figures (parallel to references).
     context, raw_data = await _build_context_str(
         entities_context=truncation_result["entities_context"],
         relations_context=truncation_result["relations_context"],
@@ -5823,6 +5916,8 @@ async def _build_query_context(
         entity_id_to_original=truncation_result["entity_id_to_original"],
         relation_id_to_original=truncation_result["relation_id_to_original"],
         progress_callback=progress_callback,
+        text_chunks_db=text_chunks_db,
+        full_docs_db=full_docs_db,
     )
 
     # Convert keywords strings to lists and add complete metadata to raw_data
@@ -6471,6 +6566,13 @@ async def naive_query(
     """
     Execute naive query and return unified QueryResult object.
 
+    Figure indexing mirrors ``kg_query`` / ``_build_context_str`` (same pipeline,
+    no separate ``_build_context_str`` stage here): after
+    ``generate_reference_list_from_chunks``, call ``index_figures_on_chunks``
+    (needs ``text_chunks_db`` + ``full_docs_db``), inject Figure List in
+    ``llm_select`` via ``naive_query_context_llm_select``, and post-process with
+    ``present_drawings`` or off-mode References append. No drawing-menu injection.
+
     Args:
         query: Query string
         chunks_vdb: Document chunks vector database
@@ -6478,6 +6580,9 @@ async def naive_query(
         global_config: Global configuration
         hashing_kv: Cache storage
         system_prompt: System prompt
+        text_chunks_db: Text chunk KV (sidecar refs for figure Index)
+        progress_callback: Optional progress callback
+        full_docs_db: Full-doc KV for sidecar / drawings.json lookup
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -6532,9 +6637,13 @@ async def naive_query(
         else "Multiple Paragraphs"
     )
 
-    # Use the provided system prompt or default
-    sys_prompt_template = (
-        system_prompt if system_prompt else PROMPTS["naive_rag_response"]
+    # Figure path: naive_rag_response(_llm_select) for token overhead estimate.
+    llm_select_mode = is_llm_select_present_mode(global_config)
+    # Use the provided system prompt or default (for token overhead estimate)
+    sys_prompt_template = system_prompt if system_prompt else (
+        PROMPTS["naive_rag_response_llm_select"]
+        if llm_select_mode
+        else PROMPTS["naive_rag_response"]
     )
 
     # Create a preliminary system prompt with empty content_data to calculate overhead
@@ -6572,6 +6681,15 @@ async def naive_query(
         processed_chunks
     )
 
+    # Parallel to references: letter labels / Figure List on truncated chunks.
+    llm_select = is_llm_select_present_mode(global_config)
+    index_result = await index_figures_on_chunks(
+        processed_chunks_with_ref_ids,
+        text_chunks_db,
+        full_docs_db,
+    )
+    processed_chunks_with_ref_ids = index_result.chunks
+
     logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
     # Build raw data structure for naive mode using processed chunks with reference IDs
@@ -6581,6 +6699,11 @@ async def naive_query(
         processed_chunks_with_ref_ids,
         reference_list,
         "naive",
+    )
+    # Persist whitelist / figure_reference_lines; strip figure_ids from API chunks when off.
+    apply_index_figures_to_raw_data(raw_data, index_result, llm_select=llm_select)
+    await audit_after_index_figures(
+        raw_data, text_chunks_db, index_result, query=query
     )
 
     # Add complete metadata for naive mode
@@ -6596,42 +6719,56 @@ async def naive_query(
     }
 
     # Build chunks_context from processed chunks with reference IDs
-    text_units_str = render_chunks_context_text(processed_chunks_with_ref_ids)
+    # llm_select: serialize figure_ids on each chunk JSON line (like reference_id).
+    text_units_str = render_chunks_context_text(
+        processed_chunks_with_ref_ids,
+        include_figure_ids=llm_select,
+    )
     reference_list_str = "\n".join(
         f"[{ref['reference_id']}] {ref['file_path']}"
         for ref in reference_list
         if ref["reference_id"]
     )
 
-    naive_context_template = PROMPTS["naive_query_context"]
+    # Inject Figure List beside Reference Document List when llm_select.
+    naive_context_template = (
+        PROMPTS["naive_query_context_llm_select"]
+        if llm_select
+        else PROMPTS["naive_query_context"]
+    )
     context_content = naive_context_template.format(
         text_chunks_str=text_units_str,
         reference_list_str=reference_list_str,
+        **(
+            {"figure_list_str": index_result.figure_list_str}
+            if llm_select
+            else {}
+        ),
     )
 
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(content=context_content, raw_data=raw_data)
 
+    default_naive_sys = (
+        PROMPTS["naive_rag_response_llm_select"]
+        if llm_select
+        else PROMPTS["naive_rag_response"]
+    )
+    sys_prompt_template = system_prompt if system_prompt else default_naive_sys
     sys_prompt = sys_prompt_template.format(
         response_type=query_param.response_type,
         user_prompt=user_prompt,
         content_data=context_content,
     )
 
-    sys_prompt = await append_drawing_menu_to_sys_prompt(
-        sys_prompt,
-        raw_data,
-        text_chunks_db,
-        full_docs_db,
-        global_config,
-    )
+    user_query = query
+    _stash_user_query_in_raw_data(raw_data, user_query)
+
     drawing_menu_cache_key = ""
-    if is_llm_select_present_mode(global_config):
+    if llm_select:
         drawing_menu_cache_key = ",".join(
             sorted(drawing_candidate_whitelist_from_raw_data(raw_data))
         )
-
-    user_query = query
 
     if query_param.only_need_prompt:
         prompt_content = "\n\n".join([sys_prompt, "---User Query---", user_query])
@@ -6722,11 +6859,16 @@ async def naive_query(
                 .strip()
             )
 
+        # llm_select: parse present_drawings (strip-retain); off: append undeclared figure lines.
         if is_llm_select_present_mode(global_config):
             response = apply_present_drawings_to_raw_data(
                 raw_data,
                 response,
                 whitelist=whitelist,
+            )
+        else:
+            response, _ = apply_off_references_append_to_response(
+                response, raw_data, global_config
             )
 
         return QueryResult(content=response, raw_data=raw_data)
@@ -6743,8 +6885,20 @@ async def naive_query(
                 raw_data=raw_data,
                 whitelist=whitelist,
             )
+        else:
+            metadata = raw_data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                raw_data["metadata"] = metadata
+            metadata["deferred_off_references_append"] = True
+            stream_iter = wrap_off_references_stream(
+                response,
+                raw_data=raw_data,
+            )
         return QueryResult(
             response_iterator=stream_iter,
             raw_data=raw_data,
             is_streaming=True,
         )
+
+

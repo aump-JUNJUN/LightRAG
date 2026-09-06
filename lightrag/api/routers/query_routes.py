@@ -23,7 +23,10 @@ from lightrag.constants import (
     MAX_ROLE_CHARS,
 )
 from lightrag.utils import logger
-from lightrag.sidecar.query_attachments import is_present_drawings_stream_wrapper
+from lightrag.sidecar.query_attachments import (
+    is_off_references_stream_wrapper,
+    is_present_drawings_stream_wrapper,
+)
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -646,6 +649,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             references = result.get("data", {}).get("references", [])
             metadata = result.get("metadata") or {}
             deferred_attachments = bool(metadata.get("deferred_attachment_enrich"))
+            deferred_off_append = bool(metadata.get("deferred_off_references_append"))
             attachments = (
                 []
                 if deferred_attachments
@@ -688,7 +692,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     except Exception as e:
                         logger.error(f"Streaming error: {str(e)}")
                         yield f"{json.dumps({'error': str(e)})}\n"
-
+                        
+                # After stream: llm_select — parse <present_drawings>, enrich Related figures.
                 if (
                     deferred_attachments
                     and rag is not None
@@ -709,6 +714,27 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     except Exception as e:
                         logger.error(
                             f"Deferred attachment enrich failed: {str(e)}",
+                            exc_info=True,
+                        )
+                        yield f"{json.dumps({'error': str(e)})}\n"
+
+                # After stream: off mode — append retrieved figure lines under References
+                # (marker + "- [a] im-…" when the model did not declare any).
+                elif (
+                    deferred_off_append
+                    and rag is not None
+                    and is_off_references_stream_wrapper(response_stream)
+                ):
+                    try:
+                        global_config = rag._build_global_config()
+                        append_delta = response_stream.finalize_off_append(
+                            global_config
+                        )
+                        if append_delta:
+                            yield f"{json.dumps({'response': append_delta})}\n"
+                    except Exception as e:
+                        logger.error(
+                            f"Off References append failed: {str(e)}",
                             exc_info=True,
                         )
                         yield f"{json.dumps({'error': str(e)})}\n"
