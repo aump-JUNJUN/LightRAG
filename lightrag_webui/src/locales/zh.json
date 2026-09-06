@@ -415,6 +415,11 @@
       "thinking": "正在思考...",
       "thinkingTime": "思考用时 {{time}} 秒",
       "thinkingInProgress": "思考进行中...",
+      "relatedFigures": "相关图片",
+      "showMoreFigures": "展开其余 {{count}} 张",
+      "showFewerFigures": "收起图片",
+      "expandRetrievedFigures": "展开 {{count}} 条检索图引用",
+      "collapseRetrievedFigures": "收起检索图引用",
       "responseTime": "响应时间 {{time}}秒",
       "firstTokenTime": "首字 {{time}}秒",
       "progress": {

@@ -415,6 +415,11 @@
       "thinking": "Thinking...",
       "thinkingTime": "Thinking time {{time}}s",
       "thinkingInProgress": "Thinking in progress...",
+      "relatedFigures": "Related figures",
+      "showMoreFigures": "Show {{count}} more figures",
+      "showFewerFigures": "Show fewer figures",
+      "expandRetrievedFigures": "Show {{count}} retrieved figures",
+      "collapseRetrievedFigures": "Hide retrieved figures",
       "responseTime": "Response time {{time}}s",
       "firstTokenTime": "First token {{time}}s",
       "progress": {
