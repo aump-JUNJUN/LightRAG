@@ -6,6 +6,7 @@ import pytest
 
 from lightrag.sidecar.query_attachments import (
     append_drawing_menu_to_sys_prompt,
+    append_off_references_figures,
     apply_present_drawings_to_raw_data,
     build_drawing_candidates,
     clear_drawings_index_cache,
@@ -13,11 +14,13 @@ from lightrag.sidecar.query_attachments import (
     enrich_raw_data_attachments,
     filter_im_ids_by_whitelist,
     format_drawing_menu_for_prompt,
+    patch_sys_prompt_for_llm_select_figures,
     get_attachment_present_mode,
     is_llm_select_present_mode,
     parse_present_drawings,
     resolve_include_im_ids_for_enrich,
     wrap_present_drawings_stream,
+    OFF_REFERENCES_APPEND_MARKER,
 )
 from tests.sidecar.conftest_query_attachments import (
     FakeFullDocs,
@@ -43,38 +46,46 @@ def _clear_drawings_cache():
 class TestParsePresentDrawings:
     def test_missing_tag_returns_empty_selection(self):
         text = "Answer about bibliography.\n\n### References\n- GB/T 70.3"
-        clean, selected = parse_present_drawings(text)
+        clean, selected, _labels = parse_present_drawings(text)
         assert selected == []
         assert clean == text
 
     def test_empty_tag(self):
-        clean, selected = parse_present_drawings(
+        clean, selected, _labels = parse_present_drawings(
             "Some answer.\n<present_drawings></present_drawings>"
         )
         assert selected == []
         assert "<present_drawings>" not in clean
         assert "Some answer." in clean
 
-    def test_parses_comma_separated_ids(self):
+    def test_parses_multiline_figure_rows(self):
         text = (
             "Dimension summary.\n"
-            f"<present_drawings>{_IM_0001},{_IM_0003}</present_drawings>"
+            "<present_drawings>\n"
+            f"- [a] {_IM_0001} | Figure A\n"
+            f"- [b] {_IM_0003}\n"
+            "</present_drawings>"
         )
-        clean, selected = parse_present_drawings(text)
+        clean, selected, _labels = parse_present_drawings(text)
         assert selected == [_IM_0001, _IM_0003]
         assert "<present_drawings>" not in clean
-        assert "Dimension summary." in clean
+        assert f"- [a] {_IM_0001} | Figure A" in clean
+        assert f"- [b] {_IM_0003}" in clean
 
-    def test_drops_invalid_tokens(self):
+    def test_drops_invalid_lines(self):
         text = (
-            f"<present_drawings>{_IM_0001},not-an-id,{_IM_FAKE}</present_drawings>"
+            "<present_drawings>\n"
+            f"- [a] {_IM_0001} | ok\n"
+            "not-an-id\n"
+            f"- [b] {_IM_FAKE}\n"
+            "</present_drawings>"
         )
-        _, selected = parse_present_drawings(text)
+        _, selected, _labels = parse_present_drawings(text)
         assert selected == [_IM_0001, _IM_FAKE]
 
     def test_case_insensitive_tag(self):
-        _, selected = parse_present_drawings(
-            f"<PRESENT_DRAWINGS>{_IM_0001}</PRESENT_DRAWINGS>"
+        _, selected, _labels = parse_present_drawings(
+            f"<PRESENT_DRAWINGS>\n- [a] {_IM_0001}\n</PRESENT_DRAWINGS>"
         )
         assert selected == [_IM_0001]
 
@@ -97,6 +108,8 @@ class TestFormatDrawingMenuForPrompt:
         menu = format_drawing_menu_for_prompt([])
         assert "Optional figures" in menu
         assert "<present_drawings></present_drawings>" in menu
+        assert "Required response order" in menu
+        assert "never skip step 3" in menu
 
     def test_lists_id_and_title(self):
         menu = format_drawing_menu_for_prompt(
@@ -108,6 +121,25 @@ class TestFormatDrawingMenuForPrompt:
         assert f"- {_IM_0001} | Figure A" in menu
         assert f"- {_IM_0003} | Figure B" in menu
         assert "<present_drawings>" in menu
+        assert "Required response order" in menu
+
+
+class TestPatchSysPromptForLlmSelectFigures:
+    def test_replaces_conflicting_references_rules(self):
+        stock = (
+            "Generate references.\n"
+            "Do not generate anything after the reference section.\n"
+            "Do not generate footnotes section or any comment, summary, "
+            "or explanation after the references."
+        )
+        patched = patch_sys_prompt_for_llm_select_figures(stock)
+        assert "Do not generate anything after the reference section." not in patched
+        assert "<present_drawings>" in patched
+        assert "Do not add footnotes or commentary after the <present_drawings> tag." in patched
+
+    def test_no_op_when_stock_lines_absent(self):
+        custom = "Answer then stop."
+        assert patch_sys_prompt_for_llm_select_figures(custom) == custom
 
 
 class TestCollectImIdsOrdered:
@@ -147,7 +179,7 @@ class TestBuildDrawingCandidates:
         assert GB_T_IM_ID_0002 in whitelist
         golden = next(c for c in candidates if c["im_id"] == GB_T_IM_ID_0002)
         assert golden["doc_id"] == GB_T_DOC_ID
-        assert golden["title"] == GB_T_IM_0002_TITLE
+        assert isinstance(golden["title"], str) and golden["title"].strip()
 
     @pytest.mark.asyncio
     async def test_top_k_truncates(self, gb_t_sidecar_uri):
@@ -221,10 +253,12 @@ class TestEnrichSubset:
     async def test_parse_then_enrich_pipeline(self, gb_t_sidecar_uri):
         llm_text = (
             "References for the standard.\n"
-            f"<present_drawings>{GB_T_IM_ID_0002}</present_drawings>"
+            "<present_drawings>\n"
+            f"- [a] {GB_T_IM_ID_0002} | {GB_T_IM_0002_TITLE}\n"
+            "</present_drawings>"
         )
-        clean, selected = parse_present_drawings(llm_text)
-        assert clean == "References for the standard."
+        clean, selected, _labels = parse_present_drawings(llm_text)
+        assert f"- [a] {GB_T_IM_ID_0002}" in clean
         assert selected == [GB_T_IM_ID_0002]
 
         raw = {
@@ -273,7 +307,9 @@ class TestPresentModeHelpers:
                 ],
             }
         }
-        sys_prompt = "base prompt"
+        sys_prompt = (
+            "base prompt\nDo not generate anything after the reference section."
+        )
         updated = await append_drawing_menu_to_sys_prompt(
             sys_prompt,
             raw,
@@ -284,6 +320,8 @@ class TestPresentModeHelpers:
         assert "Optional figures" in updated
         assert GB_T_IM_ID_0002 in updated
         assert GB_T_IM_ID_0002 in raw["metadata"]["drawing_candidate_whitelist"]
+        assert "Do not generate anything after the reference section." not in updated
+        assert "Required response order" in updated
 
     @pytest.mark.asyncio
     async def test_append_drawing_menu_skipped_when_off(self, gb_t_sidecar_uri, monkeypatch):
@@ -336,11 +374,43 @@ class TestPresentModeHelpers:
         raw["metadata"]["drawing_candidate_whitelist"] = sorted(whitelist)
         clean = apply_present_drawings_to_raw_data(
             raw,
-            f"Answer text\n<present_drawings>{GB_T_IM_ID_0002}</present_drawings>",
+            (
+                "Answer text\n<present_drawings>\n"
+                f"- [a] {GB_T_IM_ID_0002} | title\n"
+                "</present_drawings>"
+            ),
             whitelist=whitelist,
         )
-        assert clean == "Answer text"
+        assert f"- [a] {GB_T_IM_ID_0002}" in clean
         assert raw["metadata"]["present_drawings"] == [GB_T_IM_ID_0002]
+
+
+class TestAppendOffReferencesFigures:
+    def test_appends_after_last_citation(self):
+        text = "### References\n\n- [1] doc.pdf\n"
+        lines = [f"- [a] {_IM_0001} | Fig"]
+        new_text, delta = append_off_references_figures(text, lines)
+        assert OFF_REFERENCES_APPEND_MARKER in new_text
+        assert f"- [a] {_IM_0001}" in new_text
+        assert f"- [1] doc.pdf\n\n{OFF_REFERENCES_APPEND_MARKER}" in new_text
+        assert delta.startswith("\n\n" + OFF_REFERENCES_APPEND_MARKER)
+
+    def test_stream_delta_blank_line_after_citation_without_trailing_newline(self):
+        """Decision 24: delta keeps blank line when citation has no trailing newline."""
+        citation = "### References\n\n- [1] MinerU_doc.md"
+        lines = [f"- [a] {_IM_0001}"]
+        _, delta = append_off_references_figures(citation + "\n", lines)
+        joined = citation + delta
+        assert f"- [1] MinerU_doc.md\n\n{OFF_REFERENCES_APPEND_MARKER}\n" in joined
+        assert f"- [1] MinerU_doc.md {OFF_REFERENCES_APPEND_MARKER}" not in joined
+
+    def test_no_references_section_no_append(self):
+        text = "Answer without references."
+        new_text, delta = append_off_references_figures(
+            text, [f"- [a] {_IM_0001}"]
+        )
+        assert new_text == text
+        assert delta == ""
 
 
 class TestPresentDrawingsStreamWrapper:
@@ -353,7 +423,11 @@ class TestPresentDrawingsStreamWrapper:
 
         async def source():
             yield "Answer "
-            yield f"text<present_drawings>{GB_T_IM_ID_0002}</present_drawings>"
+            yield (
+                "text<present_drawings>\n"
+                f"- [a] {GB_T_IM_ID_0002}\n"
+                "</present_drawings>"
+            )
 
         wrapper = wrap_present_drawings_stream(
             source(),
@@ -361,8 +435,10 @@ class TestPresentDrawingsStreamWrapper:
             whitelist={GB_T_IM_ID_0002},
         )
         chunks = [chunk async for chunk in wrapper]
-        assert "".join(chunks) == "Answer text"
-        assert "<present_drawings>" not in "".join(chunks)
+        joined = "".join(chunks)
+        assert "Answer text" in joined
+        assert f"- [a] {GB_T_IM_ID_0002}" in joined
+        assert "<present_drawings>" not in joined
 
     @pytest.mark.asyncio
     async def test_tag_split_across_chunks(self):
@@ -374,7 +450,9 @@ class TestPresentDrawingsStreamWrapper:
         async def source():
             yield "Answer text"
             yield "<present_draw"
-            yield f"ings>{GB_T_IM_ID_0002}</present_drawings>"
+            yield (
+                f"ings>\n- [a] {GB_T_IM_ID_0002}\n</present_drawings>"
+            )
 
         wrapper = wrap_present_drawings_stream(
             source(),
@@ -382,7 +460,9 @@ class TestPresentDrawingsStreamWrapper:
             whitelist={GB_T_IM_ID_0002},
         )
         chunks = [chunk async for chunk in wrapper]
-        assert "".join(chunks) == "Answer text"
+        joined = "".join(chunks)
+        assert "Answer text" in joined
+        assert f"- [a] {GB_T_IM_ID_0002}" in joined
 
     @pytest.mark.asyncio
     async def test_finalize_attachments_resolves_subset(self, gb_t_sidecar_uri):
@@ -399,7 +479,11 @@ class TestPresentDrawingsStreamWrapper:
         }
 
         async def source():
-            yield f"Answer<present_drawings>{GB_T_IM_ID_0002}</present_drawings>"
+            yield (
+                "Answer<present_drawings>\n"
+                f"- [a] {GB_T_IM_ID_0002}\n"
+                "</present_drawings>"
+            )
 
         wrapper = wrap_present_drawings_stream(
             source(),

@@ -67,6 +67,27 @@ def test_sidecar_uri_round_trip_unicode_and_spaces(tmp_path):
 
 
 @pytest.mark.offline
+def test_resolve_sidecar_uri_legacy_windows_netloc_path():
+    """URIs from older sidecar_uri_for placed the drive letter in netloc."""
+    legacy = (
+        "file://E%3A%5Chot100%5Ccontributor%5Cinputs%5C__parsed__%5C"
+        "demo.md.parsed/"
+    )
+    resolved = resolve_sidecar_uri(legacy)
+    assert resolved == Path(r"E:\hot100\contributor\inputs\__parsed__\demo.md.parsed")
+
+
+@pytest.mark.offline
+def test_sidecar_uri_round_trip_windows_drive_path(tmp_path):
+    sidecar_dir = tmp_path / "nested" / "demo.docx.parsed"
+    sidecar_dir.mkdir(parents=True)
+    uri = sidecar_uri_for(sidecar_dir)
+    assert uri.startswith("file:///")
+    assert "%5C" not in uri
+    assert resolve_sidecar_uri(uri) == sidecar_dir.resolve()
+
+
+@pytest.mark.offline
 def test_resolve_sidecar_uri_tolerates_missing_trailing_slash(tmp_path):
     sidecar_dir = tmp_path / "demo.parsed"
     sidecar_dir.mkdir()

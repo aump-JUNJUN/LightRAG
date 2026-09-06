@@ -4298,7 +4298,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 and isinstance(metadata, dict)
                 and metadata.get("deferred_attachment_enrich")
             )
-            if deferred_attachment_enrich:
+            # Prompt/context-only queries skip LLM answers; do not populate
+            # Related figures (especially noisy under ATTACHMENT_PRESENT_MODE=off).
+            skip_attachment_enrich = (
+                param.only_need_prompt or param.only_need_context
+            )
+            if deferred_attachment_enrich or skip_attachment_enrich:
                 if "data" not in raw_data or not isinstance(raw_data["data"], dict):
                     raw_data["data"] = {}
                 raw_data["data"]["attachments"] = []

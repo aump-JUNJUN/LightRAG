@@ -1,17 +1,4 @@
-"""PR-1 L3 tests: ``enrich_raw_data_attachments`` end-to-end with mocked storage.
-
-Layer 3 wires L1 collection and L2 sidecar resolution together and writes the
-final ``raw_data["data"]["attachments"]`` list consumed by HTTP and the WebUI.
-
-Coverage:
-- Empty raw_data / no im-ids → stable structure or ``attachments: []``
-- Golden single ``<drawing>`` chunk → full attachment record
-- Missing ``full_docs`` → fail-soft empty attachments
-- Idempotent re-enrich → identical attachment list
-
-Uses ``FakeFullDocs`` for ``full_docs.get_by_id → sidecar_location`` and optional
-``FakeTextChunks`` for chunk-level doc mapping. Depends on the GB/T sidecar fixture.
-"""
+"""Layer 3: enrich_raw_data_attachments end-to-end (mocked full_docs)."""
 
 from __future__ import annotations
 
@@ -35,8 +22,6 @@ _IM_0001 = f"im-{_DOC_HASH}-0001"
 
 
 class FakeTextChunks:
-    """Minimal text_chunks stub returning persisted chunk records by chunk_id."""
-
     def __init__(self, records: dict[str, dict]):
         self._records = records
 
@@ -46,7 +31,6 @@ class FakeTextChunks:
 
 @pytest.fixture(autouse=True)
 def _clear_drawings_cache():
-    """Reset drawings.json cache so L2 disk reads do not leak between tests."""
     clear_drawings_index_cache()
     yield
     clear_drawings_index_cache()
@@ -54,11 +38,8 @@ def _clear_drawings_cache():
 
 @pytest.mark.offline
 class TestEnrichRawDataAttachments:
-    """End-to-end enrich: collect → resolve → write ``data.attachments``."""
-
     @pytest.mark.asyncio
     async def test_enrich_empty_raw_data(self, gb_t_sidecar_uri):
-        """Empty input dict is returned unchanged without creating a ``data`` key."""
         raw = {}
         result = await enrich_raw_data_attachments(
             raw, None, FakeFullDocs(gb_t_sidecar_uri)
@@ -67,7 +48,6 @@ class TestEnrichRawDataAttachments:
 
     @pytest.mark.asyncio
     async def test_enrich_no_im_ids(self, gb_t_sidecar_uri):
-        """Chunks without drawing tags produce ``attachments: []``."""
         raw = {"data": {"entities": [], "chunks": [{"content": "no drawings"}]}}
         result = await enrich_raw_data_attachments(
             raw, None, FakeFullDocs(gb_t_sidecar_uri)
@@ -76,13 +56,6 @@ class TestEnrichRawDataAttachments:
 
     @pytest.mark.asyncio
     async def test_enrich_golden_shape(self, gb_t_sidecar_uri):
-        """Golden chunk with GB_T_IM_ID_0002 yields a valid attachment without mutating other fields.
-
-        Verifies the PR-1 contract:
-        - at least one attachment with expected jpg path and title
-        - ``assert_valid_attachment`` checks required keys
-        - references/chunks remain identical (enrich only appends attachments)
-        """
         chunk_id = f"{GB_T_DOC_ID}-chunk-017"
         raw = {
             "data": {
@@ -97,7 +70,6 @@ class TestEnrichRawDataAttachments:
                 "references": [{"reference_id": "1", "file_path": "x.md"}],
             }
         }
-        # text_chunks supplies chunk-level full_doc_id for im-id → doc_id mapping.
         text_chunks = FakeTextChunks(
             {
                 chunk_id: {
@@ -126,7 +98,6 @@ class TestEnrichRawDataAttachments:
 
     @pytest.mark.asyncio
     async def test_enrich_without_full_docs(self):
-        """When full_docs is unavailable, enrich degrades to ``attachments: []`` (fail-soft)."""
         raw = {
             "data": {
                 "chunks": [
@@ -139,7 +110,6 @@ class TestEnrichRawDataAttachments:
 
     @pytest.mark.asyncio
     async def test_enrich_idempotent(self, gb_t_sidecar_uri):
-        """Calling enrich twice on the same raw_data yields an identical attachment list."""
         raw = {
             "data": {
                 "chunks": [
