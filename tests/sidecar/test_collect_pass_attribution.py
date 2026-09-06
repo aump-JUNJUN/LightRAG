@@ -1,20 +1,28 @@
-"""Pass 1/2/3 归因测试 + ``llm_select`` 下的 ``collect_im_ids_ordered``（PR-4）。
+"""Collect attribution helpers + ordered collect for the abc Index path.
 
-两层结构：
+Layers:
 
-- **Layer A**：控制变量 —— 每个 Pass **单独**测，其它 Pass 故意留空。
-- **Layer B**：合并顺序 —— ``collect_im_ids_ordered`` 按 Pass 1 → 2 → 3 排队（menu 用）。
-- **Layer C**：``build_drawing_candidates`` 与 ordered collect、top_k 的衔接。
+- **Layer A** — control-variable checks on the three low-level helpers
+  (content tags / KG entity names / sidecar). These helpers still exist;
+  the live Index path does **not** use the entity helper.
+- **Layer B** — ``collect_im_ids_ordered``: walk chunks in **retrieval list
+  order**; within each chunk, **figure_chunk (sidecar) → text_chunk
+  (content ``<drawing>`` tags)**; dedupe; **no KG-entity pass**.
+- **Layer C** — ``build_drawing_candidates`` follows ordered collect +
+  ``top_k`` / ``drawings.json`` title resolution.
 
-离线复现（无需 WebUI / 无需起 server）::
+Offline repro (no WebUI / no server)::
 
     pytest tests/sidecar/test_collect_pass_attribution.py -v
 
-Pass 定义（与 ``scripts/debug_collect_im_ids.py`` 一致）：
+Helper names (historical Pass 1/2/3; Layer A only):
 
-- **Pass 1**：``collect_im_ids_from_chunk_content`` —— chunk 正文里的 ``<drawing id="im-…">``（Route B / weak route）。
-- **Pass 2**：``collect_im_ids_from_entities`` —— KG 实体名即 ``im-…``（Route A 身份，增强 id 进 LLM）。
-- **Pass 3**：``collect_im_ids_from_sidecar_records`` —— KV 里 chunk 的 ``sidecar``（Route A 绑定，attachments 用）。
+- **Pass 1 / text_chunk**: ``collect_im_ids_from_chunk_content`` —
+  ``<drawing id="im-…">`` in chunk text.
+- **Pass 2 / entity**: ``collect_im_ids_from_entities`` — KG
+  ``entity_name`` is an ``im-…`` id (not used by ordered Index collect).
+- **Pass 3 / figure_chunk**: ``collect_im_ids_from_sidecar_records`` —
+  persisted chunk ``sidecar`` drawing refs / primary id.
 """
 
 from __future__ import annotations
@@ -37,20 +45,20 @@ from tests.sidecar.conftest_query_attachments import (
 )
 
 
-# GB/T 70.3 文档 hash，与 conftest 及 dickens-part1 一致
+# GB/T 70.3 doc hash — shared with conftest / dickens-part1 fixtures
 _DOC_HASH = "116da71bde652ed78cf28934d0712aa6"
 _IM_0001 = f"im-{_DOC_HASH}-0001"
 _IM_0002 = GB_T_IM_ID_0002
 _IM_0003 = f"im-{_DOC_HASH}-0003"
-_IM_0008 = f"im-{_DOC_HASH}-0008"  # T1-A1 量规图等 pure Route A 示例常用
+_IM_0008 = f"im-{_DOC_HASH}-0008"  # common pure Route A example (e.g. gauge)
 
 
-# prose chunk（Route B）与 mm-drawing chunk（Route A）的 chunk_id 形态
+# Chunk-id shapes: prose (weak / text tags) vs mm-drawing (strong / sidecar)
 _CHUNK_PROSE = f"{GB_T_DOC_ID}-chunk-017"
 _CHUNK_MM = f"{GB_T_DOC_ID}-mm-drawing-000"
 
 
-# 普通正文 chunk 的 sidecar：type=block，Pass 3 不应从中抽出 drawing id
+# Block sidecar: type=block — figure_chunk helper must not yield drawing ids
 _BLOCK_SIDECAR = {
     "type": "block",
     "id": "block-1",
@@ -58,7 +66,7 @@ _BLOCK_SIDECAR = {
 }
 
 
-# Route A 典型正文：有 [Image Name]，render 后无 im-id 字符串
+# Typical Route A body: has [Image Name], no im-id string after render
 _ROUTE_A_CONTENT = (
     "[Image Name]内六角沉头螺钉尺寸示意图\n"
     "[Image Type]Illustration\n\n"
@@ -67,7 +75,7 @@ _ROUTE_A_CONTENT = (
 
 
 def _sidecar_records(raw: dict, records: dict[str, dict]) -> list[dict | None]:
-    """按 raw_data 里 chunk 顺序，从假 KV 取出 sidecar 记录列表（供 Pass 3）。"""
+    """Map fake KV records onto chunks in ``raw_data`` order (Pass 3 input)."""
     chunks = raw.get("data", {}).get("chunks") or []
     return [
         records.get(chunk.get("chunk_id") or "")
@@ -80,7 +88,7 @@ def _attribute_passes(
     raw: dict,
     records: dict[str, dict],
 ) -> dict[str, set[str]]:
-    """分别跑 Pass 1/2/3 三个独立函数，返回各行归因结果（未合并）。"""
+    """Run Pass 1/2/3 helpers separately (unmerged attribution)."""
     data = raw.get("data") or {}
     chunks = data.get("chunks") or []
     entities = data.get("entities") or []
@@ -91,13 +99,12 @@ def _attribute_passes(
     }
 
 
-
 @pytest.mark.offline
 class TestPassAttributionIsolated:
-    """Layer A：控制变量 —— 一次只让一条 Pass 有贡献，其余必须为空。"""
+    """Layer A: one helper contributes; the other two stay empty."""
 
     def test_pass1_only_from_chunk_drawing_tags(self):
-        """纯 Pass 1：prose 里带 ``<drawing id=``；无 im 实体；sidecar 为 block。"""
+        """Pass 1 only: prose ``<drawing id=``; no im entity; block sidecar."""
         raw = {
             "data": {
                 "chunks": [
@@ -115,9 +122,8 @@ class TestPassAttributionIsolated:
         assert attr["pass2"] == set()
         assert attr["pass3"] == set()
 
-
     def test_pass2_only_from_kg_entity_name(self):
-        """纯 Pass 2：``[Image Name]`` chunk 无 tag；KG 实体名为 im-id；sidecar 为 block。"""
+        """Pass 2 only: Route A body (no tag); entity name is im-id; block sidecar."""
         raw = {
             "data": {
                 "chunks": [
@@ -135,9 +141,8 @@ class TestPassAttributionIsolated:
         assert attr["pass2"] == {_IM_0002}
         assert attr["pass3"] == set()
 
-
     def test_pass3_only_from_sidecar_metadata(self):
-        """纯 Pass 3：正文无 tag、无 im 实体；mm chunk 的 sidecar.type=drawing。"""
+        """Pass 3 only: no content tag, no im entity; sidecar.type=drawing."""
         raw = {
             "data": {
                 "chunks": [
@@ -163,9 +168,8 @@ class TestPassAttributionIsolated:
         assert attr["pass2"] == set()
         assert attr["pass3"] == {_IM_0008}
 
-
     def test_route_a_pass2_and_pass3_without_pass1(self):
-        """T1 式 pure Route A：Pass 2 + Pass 3 同时命中，Pass 1 为空（反驳只能 weak route）。"""
+        """Route A: Pass 2 + Pass 3 hit; Pass 1 empty (not weak-route-only)."""
         raw = {
             "data": {
                 "chunks": [
@@ -198,10 +202,10 @@ class TestPassAttributionIsolated:
 
 @pytest.mark.offline
 class TestCollectImIdsOrderedForLlmSelect:
-    """Layer B: chunk-centric ordered collect — P3→P1 per chunk, deduped (no Pass 2)."""
+    """Layer B: retrieval chunk order × per-chunk figure_chunk→text_chunk (no entity)."""
 
     def test_entity_pass2_not_collected(self):
-        """Pass 2 (KG entity names) is omitted in the abc index scheme."""
+        """KG entity im-ids are omitted from ``collect_im_ids_ordered``."""
         raw = {
             "data": {
                 "chunks": [{"content": f'<drawing id="{_IM_0001}"/>'}],
@@ -213,9 +217,8 @@ class TestCollectImIdsOrderedForLlmSelect:
         }
         assert collect_im_ids_ordered(raw) == [_IM_0001]
 
-
     def test_pass3_before_pass1_per_chunk(self):
-        """Within one chunk, Pass 3 ids precede Pass 1 ids."""
+        """Within one chunk: figure_chunk (sidecar) ids before text_chunk tags."""
         raw = {
             "data": {
                 "chunks": [
@@ -238,9 +241,8 @@ class TestCollectImIdsOrderedForLlmSelect:
         }
         assert collect_im_ids_ordered(raw, records) == [_IM_0003, _IM_0001]
 
-
     def test_pass1_chunk_retrieval_order_preserved(self):
-        """Pass 1 内多个 tag：顺序跟随 chunks 检索列表顺序。"""
+        """Across chunks: tag order follows the retrieval ``chunks`` list order."""
         raw = {
             "data": {
                 "entities": [],
@@ -252,9 +254,8 @@ class TestCollectImIdsOrderedForLlmSelect:
         }
         assert collect_im_ids_ordered(raw) == [_IM_0003, _IM_0001]
 
-
     def test_collect_im_ids_set_has_no_order(self):
-        """``off`` 全量模式用 set union：只关心成员，无顺序（对比 ordered）。"""
+        """``collect_im_ids`` (set union, still includes entities) has no order."""
         raw = {
             "data": {
                 "chunks": [
@@ -280,11 +281,11 @@ class TestCollectImIdsOrderedForLlmSelect:
 
 @pytest.mark.offline
 class TestBuildDrawingCandidatesOrderedForLlmSelect:
-    """Layer C：menu 候选构建与 ordered collect、top_k、drawings.json 标题解析。"""
+    """Layer C: menu candidates follow ordered collect, top_k, and drawings.json titles."""
 
     @pytest.mark.asyncio
     async def test_candidates_follow_collect_im_ids_ordered(self, gb_t_sidecar_uri):
-        """候选列表顺序应与 ``collect_im_ids_ordered`` 一致（无 KG entity 趟）。"""
+        """Candidate order matches ``collect_im_ids_ordered`` (entity ids ignored)."""
         raw = {
             "data": {
                 "chunks": [
@@ -306,7 +307,7 @@ class TestBuildDrawingCandidatesOrderedForLlmSelect:
 
     @pytest.mark.asyncio
     async def test_top_k_truncates_ordered_candidates(self, gb_t_sidecar_uri):
-        """``ATTACHMENT_CANDIDATE_TOP_K``：在有序列表上截前 k 条进 menu。"""
+        """``top_k`` keeps the first k ids from the ordered candidate list."""
         raw = {
             "data": {
                 "chunks": [
@@ -326,12 +327,11 @@ class TestBuildDrawingCandidatesOrderedForLlmSelect:
         assert [c["im_id"] for c in candidates] == [_IM_0001, _IM_0002]
         assert whitelist == {_IM_0001, _IM_0002}
 
-
     @pytest.mark.asyncio
     async def test_pass1_candidate_resolves_title_from_drawings_index(
         self, gb_t_sidecar_uri
     ):
-        """Pass 1 抽到的 id 应能从 ``drawings.json`` 解析出 ``[Image Name]`` 标题（需 VLM 入库）。"""
+        """Content-tag id resolves ``[Image Name]`` title from ``drawings.json``."""
         chunk_id = _CHUNK_PROSE
         raw = {
             "data": {
